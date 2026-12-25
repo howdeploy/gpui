@@ -74,7 +74,7 @@ fn scene(g: Grid, tiles: &[AtlasTile], n: usize, kind: &str) -> Scene {
         };
         let mut sprite = sprite;
         if kind == "style" {
-            sprite.grayscale = ((n / 5 + i) % 3 == 0).into();
+            sprite.grayscale = ((n / 5 + i).is_multiple_of(3)).into();
             sprite.opacity = if n % 6 == 2 { 0.7 } else { 1.0 };
             if n % 8 >= 4 { sprite = sprite.with_premultiplied_alpha(); }
             sprite.corner_radii = Corners::all(ScaledPixels(((n / 2 + i) % 50) as f32));

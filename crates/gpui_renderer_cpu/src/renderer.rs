@@ -450,6 +450,18 @@ mod tests {
         let photo = upload(1, [0, 0, 255, 255])?;
         let original = atlas.texture_bytes(photo.texture_id);
         let mut pixels = vec![0; SIDE * SIDE];
+        let whole = DamageRegion {
+            left: 0,
+            top: 0,
+            right: SIDE as i32,
+            bottom: SIDE as i32,
+        };
+        for edge in [40., 42., 44., 46.] {
+            let frame = scene([image(photo, square(0., 0., edge))]);
+            let canvas = Canvas::new(&mut pixels, SIDE, SIDE);
+            renderer.draw_regions(&frame, canvas, &[whole], Plan { threads: 2, rows: 16 });
+            assert_eq!(atlas.texture_bytes(photo.texture_id), original, "zooming");
+        }
         for y in 0..3 {
             let frame = scene([image(photo, square(0., y as f32, 50.))]);
             renderer.draw(&frame, Canvas::new(&mut pixels, SIDE, SIDE), 1);
