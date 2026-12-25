@@ -1,0 +1,52 @@
+name: Verify Desktop Input Region
+
+on:
+  push:
+    branches:
+      - checks/desktop-input-region
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  RUST_BACKTRACE: '1'
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      GPUI_TEST_WINDOW_MANAGER: '1'
+      GPUI_LEAK_DETECTION: '1'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ci-setup
+      - name: Clippy and tests (Windows)
+        shell: bash
+        run: |
+          cargo clippy --locked -p gpui -p gpui_platform_windows --all-targets -- -D warnings
+          cargo test --locked -p gpui --lib input_
+          cargo test --locked -p gpui_platform_windows --lib input_region -- --test-threads=1
+          cargo test --locked -p gpui_platform_windows --lib hit_test -- --test-threads=1
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      GPUI_TEST_WINDOW_MANAGER: '1'
+      GPUI_LEAK_DETECTION: '1'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ci-setup
+      - name: Clippy and tests (macOS)
+        shell: bash
+        run: |
+          cargo clippy --locked -p gpui -p gpui_platform_macos --all-targets -- -D warnings
+          cargo test --locked -p gpui --lib input_
+          cargo test --locked -p gpui_platform_macos --lib -- --test-threads=1
