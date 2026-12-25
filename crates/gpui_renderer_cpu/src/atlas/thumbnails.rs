@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use gpui::{Bounds, DevicePixels, Point, PolychromeSprite};
+use gpui::{DevicePixels, Point, PolychromeSprite};
 
 use super::{Tiles, index_of};
 use crate::{
@@ -19,7 +19,7 @@ pub(super) struct Thumbnails {
 }
 
 struct Entry {
-    source: Bounds<DevicePixels>,
+    index: usize,
     size: [usize; 2],
     first_frame: u64,
     pixels: Option<Arc<Vec<u32>>>,
@@ -28,8 +28,13 @@ struct Entry {
 impl Thumbnails {
     pub(super) fn remove(&mut self, origin: Point<DevicePixels>) {
         if let Some(slots) = self.slots.get_mut() {
-            let slot = &mut slots[index_of(origin) % SLOTS];
-            *slot.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
+            let index = index_of(origin);
+            let slot = slots[index % SLOTS]
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            if slot.as_ref().is_some_and(|entry| entry.index == index) {
+                *slot = None;
+            }
         }
     }
 
@@ -72,17 +77,22 @@ impl Tiles<'_> {
         {
             return None;
         }
-        let source = sprite.tile.bounds;
+        // A moving crop often repeats just long enough to store a picture it won't use.
+        let index = index_of(sprite.tile.bounds.origin);
+        let stored = self.0.polychrome.tiles.get(index)?.as_ref()?;
+        if tile.width != stored.width || tile.height != stored.height {
+            return None;
+        }
         let size = [width as usize, height as usize];
         let thumbnails = &self.0.thumbnails;
         let slots = thumbnails
             .slots
             .get_or_init(|| std::iter::repeat_with(Mutex::default).take(SLOTS).collect());
-        let mut slot = slots[index_of(source.origin) % SLOTS]
+        let mut slot = slots[index % SLOTS]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = slot.as_mut()
-            && entry.source == source
+            && entry.index == index
             && entry.size == size
         {
             if let Some(pixels) = &entry.pixels {
@@ -113,7 +123,7 @@ impl Tiles<'_> {
         }
         // Wait for a second use. A single video frame or a changing zoom need no copy.
         *slot = Some(Entry {
-            source,
+            index,
             size,
             first_frame: thumbnails.frame,
             pixels: None,

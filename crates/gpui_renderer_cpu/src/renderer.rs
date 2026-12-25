@@ -436,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn scaling_a_crop_gives_the_same_pixels_on_the_next_frame() -> Result<()> {
+    fn cached_pictures_match_the_first_frame_and_skip_crops() -> Result<()> {
         let mut renderer = CpuRenderer::default();
         let tile = renderer
             .sprite_atlas()
@@ -448,8 +448,9 @@ mod tests {
                 Ok(Some((extent, pixels.into())))
             })?
             .context("the atlas has no tile")?;
-        let mut draw = |mut tile: AtlasTile, x| {
-            tile.bounds.size.width = DevicePixels(80);
+        let atlas = renderer.sprite_atlas().clone();
+        let original = atlas.texture_bytes(tile.texture_id);
+        let mut draw = |tile: AtlasTile, x| {
             let picture = scene([image(tile, square(x, -5., 43.))]);
             let mut pixels = vec![0; SIDE * SIDE];
             renderer.forget();
@@ -461,11 +462,16 @@ mod tests {
         assert_ne!(fractional, first);
         assert_eq!(draw(tile, 1.), first);
         assert_eq!(draw(tile, 1.25), fractional);
+        let bytes = original + 43 * 43 * 4;
+        assert_eq!(atlas.texture_bytes(tile.texture_id), bytes);
         let mut other = tile;
+        other.bounds.size.width = DevicePixels(80);
         other.bounds.origin.x += DevicePixels(17);
         let second = draw(other, 1.);
         assert_ne!(first, second);
+        assert_eq!(atlas.texture_bytes(tile.texture_id), bytes, "cropping");
         assert_eq!(draw(other, 1.), second);
+        assert_eq!(atlas.texture_bytes(tile.texture_id), bytes);
         Ok(())
     }
 

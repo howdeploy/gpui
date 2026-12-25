@@ -1,4 +1,4 @@
-name: Measure scrolling on the updated CPU renderer and check Linux windows
+name: Measure whole pictures, moving crops and zoom and test Linux windows
 on:
   push:
     branches: [checks/cpu-media-frames]
@@ -80,7 +80,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          for kind in grid small avatars stickers aligned zoom enlarged; do
+          for kind in grid small avatars stickers aligned zoom enlarged crop clipped; do
             for variant in base head; do
               echo "$kind $variant"
               timeout 240s valgrind --tool=callgrind --callgrind-out-file="$variant.$kind.count" "./$variant.frames" "$kind" 24
@@ -101,6 +101,19 @@ jobs:
           persist-credentials: false
           fetch-depth: 26
       - uses: ./.github/actions/linux-deps
+      - name: Reproduce unused cropped thumbnails with the previous version
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/crop" c02bfdd626e28cf0334f6bcfdb3280973dba0123
+          file=crates/gpui_renderer_cpu/src/renderer.rs
+          cp "$file" "$RUNNER_TEMP/crop/$file"
+          cd "$RUNNER_TEMP/crop"
+          if cargo test --locked -p gpui_renderer_cpu --lib cached_pictures_match_the_first_frame_and_skip_crops 2>&1 | tee "$RUNNER_TEMP/reproduce" | tail -25; then
+            echo "Earlier candidate unexpectedly passed"
+            exit 1
+          fi
+          grep -F 'cropping' "$RUNNER_TEMP/reproduce"
+          grep -F '0 passed; 1 failed' "$RUNNER_TEMP/reproduce"
       - name: Run the CPU renderer unit tests
         if: always() && !cancelled()
         run: |
