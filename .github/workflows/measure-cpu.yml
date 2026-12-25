@@ -1,0 +1,53 @@
+name: Profile full Linux software frames before changing the renderer
+on:
+  push:
+    branches: [checks/cpu-media-frames]
+    paths: [.github/workflows/measure-cpu.yml, crates/gpui_renderer_cpu/src/bin/media_frames.rs]
+permissions:
+  contents: read
+
+jobs:
+  profiles:
+    if: github.repository == 'howdeploy/gpui' && github.actor == 'howdeploy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BASE: eb7dd47ca464756e24135b34e3f728e9c32d8d53
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - uses: ./.github/actions/linux-deps
+      - name: Confirm unmodified sources and normal renderer configuration
+        run: |
+          set -euo pipefail
+          git diff --exit-code "$BASE" HEAD -- ':(exclude)crates/gpui_renderer_cpu/src/bin/media_frames.rs' ':(exclude).github/workflows/measure-cpu.yml'
+          sudo apt-get install -y --no-install-recommends valgrind time
+          rustc --version
+          uname -m
+          nproc
+          cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max || true
+          cargo tree --locked -p gpui_renderer_cpu -e normal,build,dev,features > "$RUNNER_TEMP/tree"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/tree"; then exit 1; fi
+      - name: Build the release renderer and independent frame driver
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p gpui_renderer_cpu --bin media_frames 2>&1 | tee "$RUNNER_TEMP/build" | tail -35
+      - name: Smoke, quick run and full frame times after 16 warmups
+        run: |
+          set -euo pipefail
+          for n in 2 32 600; do
+            for kind in grid small half avatars stickers enlarged aligned zoom clipped; do
+              /usr/bin/time -f "RSS %M KiB, user %U, kernel %S, context %w/%c" timeout 60s target/release/media_frames "$kind" "$n"
+            done
+          done
+      - name: Locate work in the complete software draw including the atlas
+        run: |
+          set -euo pipefail
+          for kind in small avatars stickers aligned; do
+            path="$RUNNER_TEMP/$kind"
+            timeout 240s valgrind --tool=callgrind --callgrind-out-file="$path" target/release/media_frames "$kind" 24
+            callgrind_annotate --auto=no --inclusive=no "$path" | sed -n '16,38p' | cut -c1-185
+          done
