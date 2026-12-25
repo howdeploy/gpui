@@ -14,12 +14,14 @@ const SIDE: usize = 128;
 
 #[derive(Default)]
 pub(super) struct Thumbnails {
+    pub(super) frame: u64,
     slots: OnceLock<Box<[Mutex<Option<Entry>>]>>,
 }
 
 struct Entry {
     source: Bounds<DevicePixels>,
     size: [usize; 2],
+    first_frame: u64,
     pixels: Option<Arc<Vec<u32>>>,
 }
 
@@ -72,9 +74,10 @@ impl Tiles<'_> {
         }
         let source = sprite.tile.bounds;
         let size = [width as usize, height as usize];
-        let slots = self.0.thumbnails.slots.get_or_init(|| {
-            std::iter::repeat_with(Mutex::default).take(SLOTS).collect()
-        });
+        let thumbnails = &self.0.thumbnails;
+        let slots = thumbnails
+            .slots
+            .get_or_init(|| std::iter::repeat_with(Mutex::default).take(SLOTS).collect());
         let mut slot = slots[index_of(source.origin) % SLOTS]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -85,12 +88,20 @@ impl Tiles<'_> {
             if let Some(pixels) = &entry.pixels {
                 return Some(pixels.clone());
             }
+            // Several bands of one frame can ask for the same picture during a zoom.
+            if thumbnails.frame.wrapping_sub(entry.first_frame) != 1 {
+                entry.first_frame = thumbnails.frame;
+                return None;
+            }
             // Don't scale a whole picture to repair a small part of a frame.
             if (area.right - area.left) * (area.bottom - area.top) * 4 < (width * height) as i32 {
                 return None;
             }
             let [w, h] = size;
-            let mut scaler = Scaler::new(Position::along(0..w as i32, 0., width, tile.width), tile.width);
+            let mut scaler = Scaler::new(
+                Position::along(0..w as i32, 0., width, tile.width),
+                tile.width,
+            );
             let mut pixels = vec![0; w * h];
             let rows = Position::along(0..h as i32, 0., height, tile.height);
             for (row, y) in pixels.chunks_exact_mut(w).zip(rows) {
@@ -101,7 +112,12 @@ impl Tiles<'_> {
             return Some(pixels);
         }
         // Wait for a second use. A single video frame or a changing zoom need no copy.
-        *slot = Some(Entry { source, size, pixels: None });
+        *slot = Some(Entry {
+            source,
+            size,
+            first_frame: thumbnails.frame,
+            pixels: None,
+        });
         None
     }
 }

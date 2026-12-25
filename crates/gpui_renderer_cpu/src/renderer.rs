@@ -459,7 +459,11 @@ mod tests {
         for edge in [40., 42., 44., 46.] {
             let frame = scene([image(photo, square(0., 0., edge))]);
             let canvas = Canvas::new(&mut pixels, SIDE, SIDE);
-            renderer.draw_regions(&frame, canvas, &[whole], Plan { threads: 2, rows: 16 });
+            let plan = Plan {
+                threads: 2,
+                rows: 16,
+            };
+            renderer.draw_regions(&frame, canvas, &[whole], plan);
             assert_eq!(atlas.texture_bytes(photo.texture_id), original, "zooming");
         }
         for y in 0..3 {

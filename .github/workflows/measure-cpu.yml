@@ -1,4 +1,4 @@
-name: Compare bounded picture reuse with the stock Linux CPU renderer
+name: Check picture reuse between frames without caching a moving zoom
 on:
   push:
     branches: [checks/cpu-media-frames]
@@ -99,8 +99,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 5
       - uses: ./.github/actions/linux-deps
+      - name: Confirm the earlier candidate stores single-frame zoom pictures
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/zoom" ed6d36b0fed074490e37bda15118b73aac787d78
+          cd "$RUNNER_TEMP/zoom"
+          if cargo test --locked -p gpui_renderer_cpu --lib scrolling_reuses_the_small_picture_only_while_the_tile_is_live 2>&1 | tee "$RUNNER_TEMP/reproduce" | tail -28; then
+            echo "Earlier candidate unexpectedly passed"
+            exit 1
+          fi
+          grep -F 'zooming' "$RUNNER_TEMP/reproduce"
+          grep -F '0 passed; 1 failed' "$RUNNER_TEMP/reproduce"
       - name: Test the CPU renderer with real software and Vulkan frames
+        if: always() && !cancelled()
         run: |
           set -euo pipefail
           cargo test --locked -p gpui_renderer_cpu --lib 2>&1 | tee "$RUNNER_TEMP/test" | tail -60

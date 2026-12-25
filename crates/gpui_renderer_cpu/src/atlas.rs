@@ -216,7 +216,10 @@ impl CpuAtlas {
 
     /// Calls `draw` with the tiles.
     pub(crate) fn with_tiles<T>(&self, draw: impl FnOnce(Tiles<'_>) -> T) -> T {
-        draw(Tiles(&self.state.borrow().backend))
+        let mut state = self.state.borrow_mut();
+        let thumbnails = &mut state.backend.thumbnails;
+        thumbnails.frame = thumbnails.frame.wrapping_add(1);
+        draw(Tiles(&state.backend))
     }
 }
 
