@@ -436,6 +436,42 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_reuses_the_small_picture_only_while_the_tile_is_live() -> Result<()> {
+        let mut renderer = CpuRenderer::default();
+        let atlas = renderer.sprite_atlas().clone();
+        let upload = |id, color: [u8; 4]| {
+            let extent = size(DevicePixels(100), DevicePixels(100));
+            atlas
+                .get_or_insert_with(image_key(id), &mut || {
+                    Ok(Some((extent, color.repeat(100 * 100).into())))
+                })?
+                .context("the atlas has no tile")
+        };
+        let photo = upload(1, [0, 0, 255, 255])?;
+        let original = atlas.texture_bytes(photo.texture_id);
+        let mut pixels = vec![0; SIDE * SIDE];
+        for y in 0..3 {
+            let frame = scene([image(photo, square(0., y as f32, 50.))]);
+            renderer.draw(&frame, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+            assert_eq!(pixels[y * SIDE], 0xffff_0000);
+        }
+        let bytes = atlas.texture_bytes(photo.texture_id);
+        assert!(bytes > original, "the resized image should be reused");
+        assert!(bytes <= original + 52 * 50 * 4);
+
+        atlas.remove(&image_key(1));
+        assert_eq!(atlas.texture_bytes(photo.texture_id), 0);
+        let next = upload(2, [255, 0, 0, 255])?;
+        assert_eq!(photo.bounds, next.bounds);
+        for y in 3..6 {
+            let frame = scene([image(next, square(0., y as f32, 50.))]);
+            renderer.draw(&frame, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+            assert_eq!(pixels[y * SIDE], 0xff00_00ff);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sprites_are_redrawn_when_their_atlas_tile_is_replaced() -> Result<()> {
         let mut renderer = CpuRenderer::default();
         let mut pixels = vec![0; SIDE * SIDE];
