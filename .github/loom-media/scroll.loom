@@ -1,0 +1,17 @@
+title "Media frames"
+
+VStack(spacing: 12, alignment: .leading) {
+    Text("Shared media").font(size: 22).weight(.bold)
+    ScrollView {
+        VStack(spacing: 8, alignment: .leading) {
+            for i in range(18) key i {
+                HStack(spacing: 12) {
+                    Media("photo:\(i)").frame(width: 50, height: 50).cornerRadius(25)
+                    Media("photo:\(i + 18)").frame(width: 120, height: 120)
+                    Media("photo:\(i + 36)").frame(width: 76, height: 76).cornerRadius(10)
+                    Text("Picture \(i)").font(size: 17)
+                }.padding(8).fillWidth().background("surface").cornerRadius(12)
+            }
+        }.fillWidth()
+    }.fillWidth().fillHeight()
+}.padding(16).fillWidth().fillHeight().background("background")

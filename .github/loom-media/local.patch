@@ -1,0 +1,15 @@
+diff --git a/Devkit/gpui/Cargo.toml b/Devkit/gpui/Cargo.toml
+--- a/Devkit/gpui/Cargo.toml
++++ b/Devkit/gpui/Cargo.toml
+@@ -15 +15 @@
+-gpui = { git = "https://github.com/TelegramMessenger/gpui", rev = "e66a0f5de1dda84b5acd9c23f458ed5cfb6fdef6", default-features = false }
++gpui = { path = "../../../gpui/crates/gpui", default-features = false }
+@@ -16 +16 @@
+-gpui_platform = { git = "https://github.com/TelegramMessenger/gpui", rev = "e66a0f5de1dda84b5acd9c23f458ed5cfb6fdef6", default-features = false, features = ["font-kit", "wayland", "x11"], optional = true }
++gpui_platform = { path = "../../../gpui/crates/gpui_platform", default-features = false, features = ["font-kit", "wayland", "x11"], optional = true }
+@@ -60 +60 @@
+-gpui_renderer_metal = { git = "https://github.com/TelegramMessenger/gpui", rev = "e66a0f5de1dda84b5acd9c23f458ed5cfb6fdef6", features = ["headless-renderer"] }
++gpui_renderer_metal = { path = "../../../gpui/crates/gpui_renderer_metal", features = ["headless-renderer"] }
+@@ -67 +67 @@
+-gpui_renderer_cpu = { git = "https://github.com/TelegramMessenger/gpui", rev = "e66a0f5de1dda84b5acd9c23f458ed5cfb6fdef6", features = ["headless-renderer"] }
++gpui_renderer_cpu = { path = "../../../gpui/crates/gpui_renderer_cpu", features = ["headless-renderer"] }
