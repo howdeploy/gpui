@@ -1,4 +1,4 @@
-name: Compare LoomDesktop media frames in the CPU renderer
+name: Compare the final full-image path against upstream in LoomDesktop
 on:
   push:
     branches: [checks/cpu-media-frames]
@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 85
     env:
       BASE: 95fc0dc0df39b43ae82b2a68bb2f8784b8a8d73a
-      PRODUCT: ${{ github.sha }}
+      PRODUCT: 992005f76b129a0113281fe6c58aa4f9f61569b8
       LOOM_HOST_CAPTURE: '1'
       LOOM_HOST_AVX2: '0'
       CARGO_PROFILE_RELEASE_LTO: 'false'
@@ -43,6 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           cp -R gpui/.github/loom-media "$RUNNER_TEMP/probe"
+          git -C gpui diff --exit-code "$PRODUCT" HEAD -- crates/
           git -C gpui diff --stat "$BASE" "$PRODUCT" -- crates/
           git -C gpui switch --detach "$BASE"
           git -C engine apply --unidiff-zero "$RUNNER_TEMP/probe/local.patch"
