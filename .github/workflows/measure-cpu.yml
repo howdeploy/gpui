@@ -1,4 +1,4 @@
-name: Reproduce repeated software resampling before the change
+name: Compare bounded picture reuse with the stock Linux CPU renderer
 on:
   push:
     branches: [checks/cpu-media-frames]
@@ -7,33 +7,111 @@ permissions:
   contents: read
 
 jobs:
-  regression:
+  profiles:
+    if: github.repository == 'howdeploy/gpui' && github.actor == 'howdeploy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      BASE: eb7dd47ca464756e24135b34e3f728e9c32d8d53
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 25
+          persist-credentials: false
+      - uses: ./.github/actions/linux-deps
+      - name: Prepare the stock renderer with the same frame driver
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends valgrind time
+          rustc --version
+          uname -m
+          nproc
+          cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max || true
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          driver=crates/gpui_renderer_cpu/src/bin/media_frames.rs
+          mkdir -p "$RUNNER_TEMP/base/$(dirname "$driver")"
+          cp "$driver" "$RUNNER_TEMP/base/$driver"
+          git diff --exit-code "$BASE" HEAD -- Cargo.lock Cargo.toml crates/gpui_renderer_cpu/Cargo.toml
+      - name: Build unmodified release profiles and check feature isolation
+        run: |
+          set -euo pipefail
+          for variant in base head; do
+            path="$RUNNER_TEMP/base"
+            if [[ "$variant" = head ]]; then path="$GITHUB_WORKSPACE"; fi
+            cd "$path"
+            cargo tree --locked -p gpui_renderer_cpu -e normal,build,dev,features > "$RUNNER_TEMP/$variant.tree"
+            if grep -F 'feature "test-support"' "$RUNNER_TEMP/$variant.tree"; then exit 1; fi
+            cargo build --locked --release -p gpui_renderer_cpu --bin media_frames 2>&1 | tee "$RUNNER_TEMP/$variant.build" | tail -50
+            cp target/release/media_frames "$RUNNER_TEMP/$variant.frames"
+          done
+      - name: Smoke and quick comparisons
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          for frames in 2 32; do
+            for kind in grid small half avatars stickers enlarged aligned zoom clipped replace crop mixed style; do
+              for variant in base head; do
+                timeout 60s "./$variant.frames" "$kind" "$frames"
+              done
+            done
+          done
+      - name: Compare all pixels of the same scroll, including 16 warmup frames per sequence
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          for kind in grid small half avatars stickers enlarged aligned zoom clipped replace crop mixed style; do
+            for variant in base head; do
+              timeout 90s "./$variant.frames" "$kind" 52 pixels | sha256sum | tee "$variant.sha"
+            done
+            cmp base.sha head.sha
+          done
+      - name: Three paired runs of 600 whole CPU frames with order reversed in the middle
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          for kind in grid small half avatars stickers enlarged aligned zoom clipped; do
+            for variant in base head head base base head; do
+              echo "$variant"
+              /usr/bin/time -f "RSS %M KiB, user %U, kernel %S, context %w/%c" timeout 60s "./$variant.frames" "$kind" 600
+            done
+          done
+      - name: Count instructions for the whole program including startup and all painters
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          for kind in small avatars stickers aligned zoom; do
+            for variant in base head; do
+              echo "$kind $variant"
+              timeout 240s valgrind --tool=callgrind --callgrind-out-file="$variant.$kind.count" "./$variant.frames" "$kind" 24
+            done
+          done
+
+  tests:
     if: github.repository == 'howdeploy/gpui' && github.actor == 'howdeploy'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      BASE: eb7dd47ca464756e24135b34e3f728e9c32d8d53
-      CARGO_TERM_COLOR: never
       CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 5
           persist-credentials: false
       - uses: ./.github/actions/linux-deps
-      - name: Confirm an unmodified renderer outside the new test
+      - name: Test the CPU renderer with real software and Vulkan frames
         run: |
           set -euo pipefail
-          git diff --exit-code "$BASE" HEAD -- crates/gpui_renderer_cpu/src ':!crates/gpui_renderer_cpu/src/renderer.rs' ':!crates/gpui_renderer_cpu/src/bin/media_frames.rs'
-          git diff "$BASE" HEAD -- crates/gpui_renderer_cpu/src/renderer.rs
-          rustc --version
-      - name: Check that the old renderer has no scaled copy to reuse
+          cargo test --locked -p gpui_renderer_cpu --lib 2>&1 | tee "$RUNNER_TEMP/test" | tail -60
+      - name: Lint the CPU renderer
+        if: always() && !cancelled()
         run: |
           set -euo pipefail
-          log="$RUNNER_TEMP/observed"
-          if cargo test --locked -p gpui_renderer_cpu --lib scrolling_reuses_the_small_picture_only_while_the_tile_is_live 2>&1 | tee "$log" | tail -38; then
-            echo "Baseline unexpectedly passed"
-            exit 1
-          fi
-          grep -F 'the resized image should be reused' "$log"
-          grep -F '0 passed; 1 failed' "$log"
+          cargo clippy --locked -p gpui_renderer_cpu --lib --tests -- -D warnings 2>&1 | tee "$RUNNER_TEMP/lint" | tail -65
+      - name: Check formatting of the changed renderer files
+        if: always() && !cancelled()
+        run: rustfmt --edition 2024 --check crates/gpui_renderer_cpu/src/{atlas,image,renderer}.rs
+      - name: Check release notes
+        if: always() && !cancelled()
+        run: ./script/release-notes check

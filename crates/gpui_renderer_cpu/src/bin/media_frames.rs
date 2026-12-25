@@ -28,13 +28,13 @@ fn bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
     }
 }
 
-fn images(renderer: &CpuRenderer, g: Grid) -> Vec<AtlasTile> {
+fn images(renderer: &CpuRenderer, g: Grid, generation: u32) -> Vec<AtlasTile> {
     (0..g.rows * g.cols).map(|id| {
         let key = AtlasKey::Image(RenderImageParams { image_id: ImageId(id), frame_index: 0 });
         renderer.sprite_atlas().get_or_insert_with(key, &mut || {
             let side = DevicePixels(g.source as i32);
             let mut bgra = Vec::with_capacity(g.source * g.source * 4);
-            let mut state = (id as u32 + 1).wrapping_mul(2654435761);
+            let mut state = (id as u32 + 1 + generation).wrapping_mul(2654435761);
             for _ in 0..g.source * g.source {
                 state ^= state << 13;
                 state ^= state >> 17;
@@ -58,7 +58,7 @@ fn scene(g: Grid, tiles: &[AtlasTile], n: usize, kind: &str) -> Scene {
         let row = (i / g.cols + g.rows - offset / stride) % g.rows;
         let x = (i % g.cols * stride) as f32;
         let y = (row * stride) as f32 - (offset % stride) as f32;
-        if y >= g.height as f32 || y + extent <= 0.0 {
+        if y >= g.height as f32 || y + (if kind == "mixed" {96.} else {extent}) <= 0.0 {
             continue;
         }
         let sprite = PolychromeSprite {
@@ -72,6 +72,29 @@ fn scene(g: Grid, tiles: &[AtlasTile], n: usize, kind: &str) -> Scene {
             content_mask: ContentMask { bounds: mask },
             corner_radii: Corners::all(ScaledPixels(g.radius)),
         };
+        let mut sprite = sprite;
+        if kind == "style" {
+            sprite.grayscale = ((n / 5 + i) % 3 == 0).into();
+            sprite.opacity = if n % 6 == 2 { 0.7 } else { 1.0 };
+            if n % 8 >= 4 { sprite = sprite.with_premultiplied_alpha(); }
+            sprite.corner_radii = Corners::all(ScaledPixels(((n / 2 + i) % 50) as f32));
+        }
+        if kind == "crop" {
+            if n % 8 < 6 {
+                sprite.tile.bounds.origin.x += DevicePixels((n / 3 % 9) as i32);
+                sprite.tile.bounds.size.width -= DevicePixels(10);
+                sprite.tile.bounds.origin.y += DevicePixels((n / 2 % 6) as i32);
+                sprite.tile.bounds.size.height -= DevicePixels(10);
+            } else {
+                sprite.tile.padding = u32::from_le_bytes([35, 102, 91, 4]);
+            }
+        }
+        if kind == "mixed" {
+            sprite.bounds.size.height = ScaledPixels(96.);
+            if i % 4 == 2 && n % 5 > 1 { sprite.bounds.origin.x += ScaledPixels(0.375); }
+            sprite.content_mask.bounds.origin.x = ScaledPixels(10.);
+            sprite.content_mask.bounds.size.width = ScaledPixels(427.);
+        }
         scene.insert_primitive(sprite);
         visible += 1;
     }
@@ -95,18 +118,26 @@ fn main() {
         "zoom" => Grid { gap: 10, width: 910, ..grid },
         "avatars" => Grid { cols: 1, rows: 26, width: 384, height: 900, source: 100, extent: 50, gap: 14, radius: 25., alpha: false },
         "stickers" => Grid { cols: 7, rows: 11, width: 602, height: 580, source: 192, extent: 80, gap: 6, radius: 0., alpha: true },
-        "small" => Grid { cols: 4, rows: 6, width: 488, height: 460, ..grid },
+        "small" | "replace" | "crop" | "mixed" | "style" => Grid { cols: 4, rows: 6, width: 488, height: 460, ..grid },
         "clipped" => Grid { cols: 1, rows: 3, width: 336, height: 505, source: 736, extent: 512, gap: 5, radius: 14., alpha: false },
         _ => panic!("unknown scene"),
     };
     let mut renderer = CpuRenderer::default();
     renderer.update_transparency(false);
-    let tiles = images(&renderer, g);
+    let mut tiles = images(&renderer, g, 0);
+    let original = renderer.sprite_atlas().texture_bytes(tiles[0].texture_id);
     let mut pixels = vec![0u32; g.width * g.height];
     let mut durations = Vec::with_capacity(frames);
     let mut regions = 0;
     let mut out = io::stdout().lock();
     for frame in 0..frames + 16 {
+        if kind == "replace" && frame % 12 == 11 {
+            for id in 0..tiles.len() {
+                renderer.sprite_atlas().remove(&AtlasKey::Image(RenderImageParams { image_id: ImageId(id), frame_index: 0 }));
+            }
+            assert_eq!(renderer.sprite_atlas().texture_bytes(tiles[0].texture_id), 0);
+            tiles = images(&renderer, g, frame as u32);
+        }
         let scene = scene(g, &tiles, frame, &kind);
         let start = Instant::now();
         let damage = renderer.draw(&scene, Canvas::new(&mut pixels, g.width, g.height), 1);
@@ -122,5 +153,7 @@ fn main() {
     }
     durations.sort_unstable();
     let at = |pct| durations[(frames - 1) * pct / 100];
-    eprintln!("{kind} frames={frames} regions={regions} p50={} p95={} p99={} max={} ns", at(50usize), at(95), at(99), at(100));
+    let stored = renderer.sprite_atlas().texture_bytes(tiles[0].texture_id) - original;
+    assert!(stored <= 4 * 1024 * 1024);
+    eprintln!("{kind} frames={frames} regions={regions} scaled={stored} p50={} p95={} p99={} max={} ns", at(50usize), at(95), at(99), at(100));
 }
