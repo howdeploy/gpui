@@ -118,6 +118,16 @@ impl AtlasChanges {
         }
     }
 
+    /// The smallest rectangle around everything written, or `None` if that isn't limited.
+    pub(crate) fn written_area(&self) -> Option<Bounds<DevicePixels>> {
+        let Self::Tiles(writes) = self else {
+            return None;
+        };
+        let mut areas = writes.iter().map(|(_, written)| *written);
+        let first = areas.next()??;
+        areas.try_fold(first, |area, written| Some(area.union(&written?)))
+    }
+
     /// Для многократных проверок в одном кадре строит индекс по одной оси.
     pub(crate) fn tile_filter(
         &self,
@@ -289,6 +299,23 @@ mod tests {
         assert!(!changes.touches(&tile(0, 0, 8)));
         assert!(!changes.touches(&tile(0, 8, 16)));
         assert!(!changes.touches(&tile(1, 0, 0)));
+    }
+
+    #[test]
+    fn the_written_area_covers_every_tile() {
+        let mut changes = AtlasChanges::default();
+        assert_eq!(changes.written_area(), None);
+        let (first, second) = (tile(0, 16, 40), tile(2, 8, 72));
+        changes.add(first.texture_id, first.bounds);
+        assert_eq!(changes.written_area(), Some(first.bounds));
+        changes.add(second.texture_id, second.bounds);
+        assert_eq!(
+            changes.written_area(),
+            Some(first.bounds.union(&second.bounds))
+        );
+        changes.add_texture(tile(1, 0, 0).texture_id);
+        assert_eq!(changes.written_area(), None);
+        assert_eq!(AtlasChanges::Everything.written_area(), None);
     }
 
     #[test]

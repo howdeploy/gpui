@@ -52,8 +52,26 @@ use gpui::{
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig, wgpu};
 
+/// Lends the input handler to `dispatch` and puts it back, unless the window got another one or lost
+/// the text focus meanwhile, as when an edit redraws the window.
+fn with_input_handler<S, T, R>(
+    state: &RefCell<S>,
+    callbacks: &RefCell<Callbacks>,
+    slot: impl Fn(&mut S) -> &mut Option<T>,
+    dispatch: impl FnOnce(&mut T) -> R,
+) -> Option<R> {
+    let mut handler = slot(&mut state.borrow_mut()).take()?;
+    let generation = callbacks.borrow().input_handler_generation;
+    let result = dispatch(&mut handler);
+    if callbacks.borrow().input_handler_generation == generation {
+        *slot(&mut state.borrow_mut()) = Some(handler);
+    }
+    Some(result)
+}
+
 #[derive(Default)]
 pub(crate) struct Callbacks {
+    input_handler_generation: u64,
     request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     input: Option<Box<dyn FnMut(gpui::PlatformInput) -> gpui::DispatchEventResult>>,
     active_status_change: Option<Box<dyn FnMut(bool)>>,
@@ -68,9 +86,13 @@ pub(crate) struct Callbacks {
     button_layout_changed: Option<Box<dyn FnMut()>>,
 }
 
-/// `wayland-client` panics on a string with a NUL byte.
+/// The longest string in a request, in bytes. A longer message than 4096 bytes ends the connection,
+/// and with it the app. The string shares it with a header and the other arguments.
+const STRING_LIMIT: usize = 4000;
+
+/// Prepares text for a request. `wayland-client` panics on a string with a NUL byte.
 fn wayland_string(text: &str) -> String {
-    text.replace('\0', " ")
+    text[..text.floor_char_boundary(STRING_LIMIT)].replace('\0', " ")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -145,6 +167,9 @@ pub(super) struct WaylandWindowState {
     renderer: Option<Renderer<WaylandCpuSurface>>,
     /// Whether the renderer draws text for subpixels in the order blue, green, red.
     is_bgr: bool,
+    /// Whether the panel has the horizontal subpixels that text is drawn for. An output that says
+    /// it has none, or has them in columns, shows colored fringes around subpixel text.
+    has_horizontal_subpixels: bool,
     /// Whether the user can drag the window by its own titlebar.
     is_movable: bool,
     bounds: Bounds<Pixels>,
@@ -820,6 +845,7 @@ impl WaylandWindowState {
             display: None,
             renderer: Some(renderer),
             is_bgr: false,
+            has_horizontal_subpixels: true,
             is_movable: options.is_movable,
             bounds,
             pending_client_resize: None,
@@ -863,13 +889,19 @@ impl WaylandWindowState {
     /// Follows the subpixels of the window's output. Returns whether their order changed.
     fn update_subpixel_layout(&mut self) -> bool {
         use wayland_client::protocol::wl_output::Subpixel;
-        let is_bgr = self
+        let subpixel = self
             .display
             .as_ref()
-            .and_then(|(_, output)| output.subpixel)
-            .is_some_and(|s| s == Subpixel::HorizontalBgr);
+            .and_then(|(_, output)| output.subpixel);
+        let is_bgr = subpixel == Some(Subpixel::HorizontalBgr);
+        let has_horizontal_subpixels = !matches!(
+            subpixel,
+            Some(Subpixel::None | Subpixel::VerticalRgb | Subpixel::VerticalBgr)
+        );
+        let had_horizontal_subpixels =
+            mem::replace(&mut self.has_horizontal_subpixels, has_horizontal_subpixels);
         if mem::replace(&mut self.is_bgr, is_bgr) == is_bgr {
-            return false;
+            return had_horizontal_subpixels != has_horizontal_subpixels;
         }
         if let Some(renderer) = &mut self.renderer {
             renderer.set_subpixel_layout(is_bgr);
@@ -1322,6 +1354,11 @@ impl WaylandWindowStatePtr {
             state.inset(),
             state.tiling,
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_horizontal_subpixels(&self) -> bool {
+        self.state.borrow().has_horizontal_subpixels
     }
 
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
@@ -2040,12 +2077,12 @@ impl WaylandWindowStatePtr {
         if self.is_blocked() {
             return;
         }
-        let mut state = self.state.borrow_mut();
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            ime.dispatch(&mut input_handler);
-            self.state.borrow_mut().input_handler = Some(input_handler);
-        }
+        with_input_handler(
+            &self.state,
+            &self.callbacks,
+            |state| &mut state.input_handler,
+            |input_handler| ime.dispatch(input_handler),
+        );
     }
 
     /// Whether the focused field accepts composition. Password fields do not.
@@ -2203,12 +2240,12 @@ impl WaylandWindowStatePtr {
             && event.keystroke.modifiers.is_subset_of(&Modifiers::shift())
             && let Some(key_char) = &event.keystroke.key_char
         {
-            let mut state = self.state.borrow_mut();
-            if let Some(mut input_handler) = state.input_handler.take() {
-                drop(state);
-                input_handler.replace_text_in_range(None, key_char);
-                self.state.borrow_mut().input_handler = Some(input_handler);
-            }
+            with_input_handler(
+                &self.state,
+                &self.callbacks,
+                |state| &mut state.input_handler,
+                |input_handler| input_handler.replace_text_in_range(None, key_char),
+            );
         }
     }
 
@@ -2531,7 +2568,14 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        self.0.callbacks.borrow_mut().input_handler_generation += 1;
         self.borrow_mut().input_handler = Some(input_handler);
+    }
+
+    fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
+        if matches!(change, gpui::TextInputStateChange::FocusLost) {
+            self.0.callbacks.borrow_mut().input_handler_generation += 1;
+        }
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
@@ -2645,10 +2689,12 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        self.borrow()
-            .renderer
-            .as_ref()
-            .is_some_and(Renderer::supports_subpixel_text)
+        let state = self.borrow();
+        state.has_horizontal_subpixels
+            && state
+                .renderer
+                .as_ref()
+                .is_some_and(Renderer::supports_subpixel_text)
     }
 
     fn minimize(&self) {
@@ -3675,6 +3721,41 @@ mod fullscreen_output_tests {
     delegate_noop!(State: ignore xdg_toplevel::XdgToplevel);
 
     #[test]
+    fn long_titles_fit_into_one_message() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let queue = connection.new_event_queue::<State>();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let compositor: wl_compositor::WlCompositor = registry.bind(1, 1, &handle, ());
+        let wm_base: xdg_wm_base::XdgWmBase = registry.bind(2, 1, &handle, ());
+        let surface = compositor.create_surface(&handle, ());
+        let toplevel = wm_base
+            .get_xdg_surface(&surface, &handle, ())
+            .get_toplevel(&handle, ());
+        connection.flush().unwrap();
+        let mut requests = vec![0; 32 * 1024];
+        assert!(server.read(&mut requests).unwrap() > 0);
+
+        for title in ["short".to_string(), "я".repeat(5000), "語".repeat(3000)] {
+            toplevel.set_title(wayland_string(&title));
+            connection.flush().unwrap();
+            let received = server.read(&mut requests).unwrap();
+            // The object, the size with the request, the length of the text, and the text.
+            let word = |ix: usize| {
+                let bytes = requests[ix * 4..].first_chunk().unwrap();
+                u32::from_ne_bytes(*bytes) as usize
+            };
+            let (size, length) = (word(1) >> 16, word(2));
+            assert_eq!(received, size);
+            assert!(size <= 4096, "a message of {size} bytes");
+            let sent = str::from_utf8(&requests[12..12 + length - 1]).unwrap();
+            assert!(title.starts_with(sent));
+            assert!(sent.len() >= title.len().min(3990), "only {}", sent.len());
+        }
+    }
+
+    #[test]
     fn windows_open_fullscreen_on_their_display() {
         // A client names its objects, so no compositor has to answer.
         let (client, mut server) = UnixStream::pair().unwrap();
@@ -3849,5 +3930,36 @@ mod surface_scale_tests {
             SurfaceScaleSource::for_surface(preferred_buffer_version, false),
             SurfaceScaleSource::PreferredBuffer,
         );
+    }
+}
+
+#[cfg(test)]
+mod input_handler_tests {
+    use super::*;
+
+    #[test]
+    fn wayland_input_handler_survives_an_ordinary_edit() {
+        let slot = RefCell::new(Some(1));
+        let callbacks = RefCell::new(Callbacks::default());
+        with_input_handler(&slot, &callbacks, |s| s, |value| *value += 1);
+        assert_eq!(slot.into_inner(), Some(2));
+    }
+
+    #[test]
+    fn wayland_input_handler_respects_focus_changes_during_an_edit() {
+        for replacement in [Some(2), None] {
+            let slot = RefCell::new(Some(1));
+            let callbacks = RefCell::new(Callbacks::default());
+            with_input_handler(
+                &slot,
+                &callbacks,
+                |s| s,
+                |_| {
+                    callbacks.borrow_mut().input_handler_generation += 1;
+                    slot.replace(replacement);
+                },
+            );
+            assert_eq!(slot.into_inner(), replacement);
+        }
     }
 }

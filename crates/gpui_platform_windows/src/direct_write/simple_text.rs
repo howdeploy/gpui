@@ -13,24 +13,21 @@ impl DirectWriteState {
     /// Whether DirectWrite shapes a line the same without the typographies of its fonts.
     ///
     /// The whole line decides, because punctuation takes the script of the text around it.
-    pub(super) fn needs_no_typography(&mut self, text: &str, font_runs: &[FontRun]) -> bool {
+    pub(super) fn needs_no_typography(&self, text: &str, font_runs: &[FontRun]) -> bool {
         text.chars().all(is_simple)
             && font_runs
                 .iter()
                 .all(|run| self.simple_text_needs_no_typography(run.font_id))
     }
 
-    fn simple_text_needs_no_typography(&mut self, font_id: FontId) -> bool {
+    fn simple_text_needs_no_typography(&self, font_id: FontId) -> bool {
         let font = &self.fonts[font_id.0];
-        *self
-            .simple_text_needs_no_typography
-            .entry(font_id)
-            .or_insert_with(|| {
-                // The features also apply to glyphs from the fallback fonts.
-                font.fallbacks.is_none()
-                    && has_default_features(font)
-                    && !has_unapplied_features(&font.font_face)
-            })
+        *font.simple_text_needs_no_typography.get_or_init(|| {
+            // The features also apply to glyphs from the fallback fonts.
+            font.fallbacks.is_none()
+                && has_default_features(font)
+                && !has_unapplied_features(&font.font_face)
+        })
     }
 }
 
@@ -256,7 +253,7 @@ mod tests {
             ),
         ] {
             let font_id = fonts.font_id(&font)?;
-            let mut state = fonts.state.write();
+            let state = fonts.state.read();
             assert_eq!(
                 state.simple_text_needs_no_typography(font_id),
                 expected,

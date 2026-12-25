@@ -1,4 +1,4 @@
-name: Check picture reuse between frames without caching a moving zoom
+name: Measure scrolling on the updated CPU renderer and check Linux windows
 on:
   push:
     branches: [checks/cpu-media-frames]
@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
-      BASE: eb7dd47ca464756e24135b34e3f728e9c32d8d53
+      BASE: 95fc0dc0df39b43ae82b2a68bb2f8784b8a8d73a
       CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -70,7 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          for kind in grid small half avatars stickers enlarged aligned zoom clipped; do
+          for kind in grid small half avatars stickers enlarged aligned zoom clipped crop mixed; do
             for variant in base head head base base head; do
               echo "$variant"
               /usr/bin/time -f "RSS %M KiB, user %U, kernel %S, context %w/%c" timeout 60s "./$variant.frames" "$kind" 600
@@ -80,7 +80,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          for kind in small avatars stickers aligned zoom; do
+          for kind in grid small avatars stickers aligned zoom enlarged; do
             for variant in base head; do
               echo "$kind $variant"
               timeout 240s valgrind --tool=callgrind --callgrind-out-file="$variant.$kind.count" "./$variant.frames" "$kind" 24
@@ -99,20 +99,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 5
+          fetch-depth: 26
       - uses: ./.github/actions/linux-deps
-      - name: Confirm the earlier candidate stores single-frame zoom pictures
-        run: |
-          set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/zoom" ed6d36b0fed074490e37bda15118b73aac787d78
-          cd "$RUNNER_TEMP/zoom"
-          if cargo test --locked -p gpui_renderer_cpu --lib scrolling_reuses_the_small_picture_only_while_the_tile_is_live 2>&1 | tee "$RUNNER_TEMP/reproduce" | tail -28; then
-            echo "Earlier candidate unexpectedly passed"
-            exit 1
-          fi
-          grep -F 'zooming' "$RUNNER_TEMP/reproduce"
-          grep -F '0 passed; 1 failed' "$RUNNER_TEMP/reproduce"
-      - name: Test the CPU renderer with real software and Vulkan frames
+      - name: Run the CPU renderer unit tests
         if: always() && !cancelled()
         run: |
           set -euo pipefail
@@ -128,3 +117,35 @@ jobs:
       - name: Check release notes
         if: always() && !cancelled()
         run: ./script/release-notes check
+
+  windows-on-linux:
+    if: github.repository == 'howdeploy/gpui' && github.actor == 'howdeploy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_TERM_COLOR: never
+      GPUI_RENDERER: cpu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-deps
+      - name: Install test compositors
+        run: sudo apt-get install -y --no-install-recommends xvfb xauth openbox xdotool xclip x11-xkb-utils x11-utils sway wtype wl-clipboard
+      - name: Compare with the other renderer in the platform suite
+        run: |
+          set -euo pipefail
+          cargo test --locked -p gpui_platform --test renderer 2>&1 | tee "$RUNNER_TEMP/renderer.log" | tail -58
+      - name: Run the Linux platform unit tests
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          cargo test --locked -p gpui_platform_linux --features wayland,x11 --lib 2>&1 | tee "$RUNNER_TEMP/linux.log" | tail -32
+      - name: Run native X11 window and lifecycle tests
+        if: always() && !cancelled()
+        run: bash .github/scripts/linux-window-tests.sh x11
+      - name: Run native Wayland window and lifecycle tests
+        if: always() && !cancelled()
+        run: bash .github/scripts/linux-window-tests.sh wayland

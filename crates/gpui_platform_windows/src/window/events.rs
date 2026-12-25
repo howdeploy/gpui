@@ -582,6 +582,13 @@ impl WindowsWindowInner {
         ) else {
             return Some(1);
         };
+        let types_character = matches!(
+            &input,
+            PlatformInput::KeyDown(KeyDownEvent { keystroke, .. })
+                if keystroke.key_char.is_some()
+                    && !keystroke.modifiers.platform
+                    && keystroke.modifiers.control == keystroke.modifiers.alt
+        );
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -591,7 +598,13 @@ impl WindowsWindowInner {
 
         self.state.callbacks.input.set(Some(func));
 
-        if handled { Some(0) } else { Some(1) }
+        if !handled {
+            return Some(1);
+        }
+        if types_character {
+            crate::keyboard::end_dead_key(vkey, lparam);
+        }
+        Some(0)
     }
 
     fn handle_keyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
@@ -2121,13 +2134,16 @@ impl WindowsWindowInner {
         }
     }
 
-    fn with_input_handler<F, R>(&self, f: F) -> Option<R>
+    pub(super) fn with_input_handler<F, R>(&self, f: F) -> Option<R>
     where
         F: FnOnce(&mut PlatformInputHandler) -> R,
     {
         let mut input_handler = self.state.input_handler.take()?;
+        let generation = self.state.input_handler_generation.get();
         let result = f(&mut input_handler);
-        self.state.input_handler.set(Some(input_handler));
+        if self.state.input_handler_generation.get() == generation {
+            self.state.input_handler.set(Some(input_handler));
+        }
         Some(result)
     }
 
@@ -2135,12 +2151,8 @@ impl WindowsWindowInner {
     where
         F: FnOnce(&mut PlatformInputHandler, f32) -> Option<R>,
     {
-        let mut input_handler = self.state.input_handler.take()?;
-        let scale_factor = self.state.scale_factor.get();
-
-        let result = f(&mut input_handler, scale_factor);
-        self.state.input_handler.set(Some(input_handler));
-        result
+        self.with_input_handler(|handler| f(handler, self.state.scale_factor.get()))
+            .flatten()
     }
 }
 

@@ -3,14 +3,14 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use gpui_util::collections::{FxHashMap, FxHasher};
+use gpui_util::collections::FxHasher;
 use smallvec::SmallVec;
 
 use super::painted_frame::has_outside_content;
 use crate::{
-    AtlasChanges, AtlasTile, Bounds, ContentMask, DevicePixels, MonochromeSprite, PaintCustom,
-    PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, SubpixelSprite,
-    TransformationMatrix, Underline, effect::EffectImages, point,
+    AtlasChanges, AtlasTile, Bounds, ContentMask, DevicePixels, Hsla, MonochromeSprite,
+    PaintCustom, PolychromeSprite, PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow,
+    SubpixelSprite, TransformationMatrix, Underline, effect::EffectImages, point,
 };
 
 /// A rectangle of the render target, in whole device pixels.
@@ -29,15 +29,32 @@ pub struct DamageRegion {
 impl DamageRegion {
     /// The pixels a primitive can touch, with a pixel to spare for antialiased edges.
     fn painted(bounds: &Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>) -> Self {
-        let bounds = bounds.intersect(&mask.bounds);
-        if bounds.is_empty() {
-            return Self::default();
+        let edges = |bounds: &Bounds<ScaledPixels>| {
+            let Bounds { origin, size } = bounds;
+            let [left, top] = [origin.x.0, origin.y.0];
+            [left, top, left + size.width.0, top + size.height.0]
+        };
+        let [mut left, mut top, mut right, mut bottom] = edges(bounds);
+        let clip = edges(&mask.bounds);
+        // Most primitives aren't clipped.
+        let is_whole = left >= clip[0]
+            && top >= clip[1]
+            && right <= clip[2]
+            && bottom <= clip[3]
+            && bounds.size.width.0 > 0.0
+            && bounds.size.height.0 > 0.0;
+        if !is_whole {
+            let clipped = bounds.intersect(&mask.bounds);
+            if clipped.is_empty() {
+                return Self::default();
+            }
+            [left, top, right, bottom] = edges(&clipped);
         }
         Self {
-            left: (bounds.left().as_f32().floor() as i32).saturating_sub(1),
-            top: (bounds.top().as_f32().floor() as i32).saturating_sub(1),
-            right: (bounds.right().as_f32().ceil() as i32).saturating_add(1),
-            bottom: (bounds.bottom().as_f32().ceil() as i32).saturating_add(1),
+            left: floor(left).saturating_sub(1),
+            top: floor(top).saturating_sub(1),
+            right: ceil(right).saturating_add(1),
+            bottom: ceil(bottom).saturating_add(1),
         }
     }
 
@@ -78,6 +95,18 @@ impl DamageRegion {
     }
 }
 
+/// Like `value.floor() as i32`, without a call into the math library.
+fn floor(value: f32) -> i32 {
+    let whole = value as i32;
+    whole.saturating_sub(i32::from(whole as f32 > value))
+}
+
+/// Like `value.ceil() as i32`, without a call into the math library.
+fn ceil(value: f32) -> i32 {
+    let whole = value as i32;
+    whole.saturating_add(i32::from((whole as f32) < value))
+}
+
 impl From<DamageRegion> for Bounds<DevicePixels> {
     fn from(region: DamageRegion) -> Self {
         Self::from_corners(
@@ -106,6 +135,10 @@ pub struct Damage {
 impl Damage {
     fn add(&mut self, region: DamageRegion) {
         if region.is_empty() {
+            return;
+        }
+        // A shortcut for the first turn of the loop below.
+        if self.count > 0 && self.regions[0].intersect(region) == region {
             return;
         }
         self.bounds = self.bounds.union(region);
@@ -262,12 +295,15 @@ impl FrameDamage {
             bottom: target.height as i32,
         };
         let has_outside_content = has_outside_content(scene);
-        let painted = if has_outside_content {
+        let batches = if has_outside_content {
             Vec::new()
         } else {
-            painted_in_order(scene, &self.painted)
+            scene.batches().collect::<Vec<_>>()
         };
+        let mut painted = painted_in_order(scene, &batches);
+        let measure = regions_in_order(scene, &batches);
         if has_outside_content || self.target != Some(target) || buffer_count > self.recent.len() {
+            measure_primitives(&self.painted, &mut painted, measure);
             self.target = (!has_outside_content).then_some(target);
             self.recent.clear();
             self.recent.resize(
@@ -282,10 +318,13 @@ impl FrameDamage {
             match atlas {
                 AtlasChanges::Tiles(_) => {
                     let mut add = |region: DamageRegion| changed.add(region.intersect(whole));
-                    changed_primitives(&self.painted, &painted, &mut add);
+                    changed_primitives(&self.painted, &mut painted, measure, &mut add);
                     repainted_tiles(scene, atlas, add);
                 }
-                AtlasChanges::Everything => changed.add(whole),
+                AtlasChanges::Everything => {
+                    measure_primitives(&self.painted, &mut painted, measure);
+                    changed.add(whole);
+                }
             }
             changed.join_dense();
             self.recent.push_back(changed);
@@ -306,120 +345,159 @@ impl FrameDamage {
     }
 }
 
-fn painted_in_order(scene: &Scene, previous: &[Painted]) -> Vec<Painted> {
+/// Identifies the primitives of `batches`, whose regions are still empty.
+fn painted_in_order(scene: &Scene, batches: &[PrimitiveBatch]) -> Vec<Painted> {
     let mut painted = Vec::with_capacity(scene.len());
-    for batch in scene.batches() {
-        let mut push = |key,
-                        bounds: &Bounds<ScaledPixels>,
-                        mask: &ContentMask<ScaledPixels>,
-                        transformation: Option<&TransformationMatrix>| {
-            let region = match previous.get(painted.len()) {
-                Some(last) if last.key == key => last.region,
-                _ => match transformation {
-                    Some(matrix) => sprite_region(bounds, mask, matrix),
-                    None => DamageRegion::painted(bounds, mask),
-                },
-            };
-            painted.push(Painted { key, region });
-        };
+    let unmeasured = |key| Painted {
+        key,
+        region: DamageRegion::default(),
+    };
+    for batch in batches {
         match batch {
             PrimitiveBatch::Shadows(range) => {
-                for shadow in &scene.shadows[range] {
-                    let key = key(
+                let shadows = scene.shadows[range.clone()].iter();
+                painted.extend(shadows.map(|shadow| {
+                    unmeasured(key(
                         0,
                         &Shadow {
                             order: 0,
                             ..*shadow
                         },
-                    );
-                    push(key, &shadow.bounds, &shadow.content_mask, None);
-                }
+                    ))
+                }));
             }
             PrimitiveBatch::Quads(range) => {
-                for quad in &scene.quads[range] {
-                    let key = key(1, &Quad { order: 0, ..*quad });
-                    push(key, &quad.bounds, &quad.content_mask, None);
-                }
+                let quads = scene.quads[range.clone()].iter();
+                painted.extend(quads.map(|quad| unmeasured(quad_key(quad))));
             }
             PrimitiveBatch::Paths(range) => {
-                for path in &scene.paths[range] {
-                    // При общей геометрии у каждой отрисовки свои цвет, маска и правило заливки.
-                    let key = key(2, &(&path.paint, path.tiles.geometry_key()));
-                    push(key, &path.bounds(), path.content_mask(), None);
-                }
+                // При общей геометрии у каждой отрисовки свои цвет, маска и правило заливки.
+                let paths = scene.paths[range.clone()].iter();
+                painted.extend(
+                    paths.map(|path| unmeasured(key(2, &(&path.paint, path.tiles.geometry_key())))),
+                );
             }
             PrimitiveBatch::Underlines(range) => {
-                for underline in &scene.underlines[range] {
-                    let key = key(
+                let underlines = scene.underlines[range.clone()].iter();
+                painted.extend(underlines.map(|underline| {
+                    unmeasured(key(
                         3,
                         &Underline {
                             order: 0,
                             ..*underline
                         },
-                    );
-                    push(key, &underline.bounds, &underline.content_mask, None);
-                }
+                    ))
+                }));
             }
             PrimitiveBatch::MonochromeSprites { range, .. } => {
-                for sprite in &scene.monochrome_sprites[range] {
-                    let key = key(
-                        4,
-                        &MonochromeSprite {
-                            order: 0,
-                            ..*sprite
-                        },
-                    );
-                    push(
-                        key,
-                        &sprite.bounds,
-                        &sprite.content_mask,
-                        Some(&sprite.transformation),
-                    );
-                }
+                let sprites = scene.monochrome_sprites[range.clone()].iter();
+                painted.extend(sprites.map(|sprite| unmeasured(monochrome_sprite_key(sprite))));
             }
             PrimitiveBatch::SubpixelSprites { range, .. } => {
-                for sprite in &scene.subpixel_sprites[range] {
-                    let key = key(
-                        5,
-                        &SubpixelSprite {
-                            order: 0,
-                            ..*sprite
-                        },
-                    );
-                    push(
-                        key,
-                        &sprite.bounds,
-                        &sprite.content_mask,
-                        Some(&sprite.transformation),
-                    );
-                }
+                let sprites = scene.subpixel_sprites[range.clone()].iter();
+                painted.extend(sprites.map(|sprite| unmeasured(subpixel_sprite_key(sprite))));
             }
             PrimitiveBatch::PolychromeSprites { range, .. } => {
-                for sprite in &scene.polychrome_sprites[range] {
-                    let key = key(
+                let sprites = scene.polychrome_sprites[range.clone()].iter();
+                painted.extend(sprites.map(|sprite| {
+                    unmeasured(key(
                         6,
                         &PolychromeSprite {
                             order: 0,
                             ..*sprite
                         },
-                    );
-                    push(key, &sprite.bounds, &sprite.content_mask, None);
-                }
+                    ))
+                }));
             }
-            PrimitiveBatch::Customs(range) => painted.extend(
-                scene.customs[range]
+            PrimitiveBatch::Customs(range) => {
+                let effects = scene.customs[range.clone()]
                     .iter()
-                    .filter_map(PaintCustom::effect)
-                    .map(|placed| Painted {
-                        key: key(7, &placed.content_key()),
-                        region: DamageRegion::painted(&placed.effect.bounds, &placed.clip),
-                    }),
-            ),
+                    .filter_map(PaintCustom::effect);
+                painted.extend(effects.map(|placed| unmeasured(key(7, &placed.content_key()))));
+            }
             // Their content can change while the scene stays the same.
             PrimitiveBatch::Surfaces(_) | PrimitiveBatch::NativeViews(_) => {}
         }
     }
     painted
+}
+
+/// Measures primitives by their index in the drawing order, which has to grow with every call.
+fn regions_in_order<'a>(
+    scene: &'a Scene,
+    batches: &'a [PrimitiveBatch],
+) -> impl FnMut(usize) -> DamageRegion + 'a {
+    let mut rest = batches.iter();
+    let mut batch = None;
+    let mut start = 0;
+    let mut end = 0;
+    move |index| {
+        while index >= end {
+            let Some(next) = rest.next() else {
+                return DamageRegion::default();
+            };
+            start = end;
+            end += batch_len(next);
+            batch = Some(next);
+        }
+        batch.map_or_else(DamageRegion::default, |batch| {
+            primitive_region(scene, batch, index - start)
+        })
+    }
+}
+
+fn batch_len(batch: &PrimitiveBatch) -> usize {
+    match batch {
+        PrimitiveBatch::Shadows(range)
+        | PrimitiveBatch::Quads(range)
+        | PrimitiveBatch::Paths(range)
+        | PrimitiveBatch::Underlines(range)
+        | PrimitiveBatch::MonochromeSprites { range, .. }
+        | PrimitiveBatch::SubpixelSprites { range, .. }
+        | PrimitiveBatch::PolychromeSprites { range, .. }
+        | PrimitiveBatch::Customs(range)
+        | PrimitiveBatch::Surfaces(range)
+        | PrimitiveBatch::NativeViews(range) => range.len(),
+    }
+}
+
+fn primitive_region(scene: &Scene, batch: &PrimitiveBatch, offset: usize) -> DamageRegion {
+    match batch {
+        PrimitiveBatch::Shadows(range) => {
+            let shadow = &scene.shadows[range.start + offset];
+            DamageRegion::painted(&shadow.bounds, &shadow.content_mask)
+        }
+        PrimitiveBatch::Quads(range) => {
+            let quad = &scene.quads[range.start + offset];
+            DamageRegion::painted(&quad.bounds, &quad.content_mask)
+        }
+        PrimitiveBatch::Paths(range) => {
+            let path = &scene.paths[range.start + offset];
+            DamageRegion::painted(&path.bounds(), path.content_mask())
+        }
+        PrimitiveBatch::Underlines(range) => {
+            let underline = &scene.underlines[range.start + offset];
+            DamageRegion::painted(&underline.bounds, &underline.content_mask)
+        }
+        PrimitiveBatch::MonochromeSprites { range, .. } => {
+            let sprite = &scene.monochrome_sprites[range.start + offset];
+            sprite_region(&sprite.bounds, &sprite.content_mask, &sprite.transformation)
+        }
+        PrimitiveBatch::SubpixelSprites { range, .. } => {
+            let sprite = &scene.subpixel_sprites[range.start + offset];
+            sprite_region(&sprite.bounds, &sprite.content_mask, &sprite.transformation)
+        }
+        PrimitiveBatch::PolychromeSprites { range, .. } => {
+            let sprite = &scene.polychrome_sprites[range.start + offset];
+            DamageRegion::painted(&sprite.bounds, &sprite.content_mask)
+        }
+        PrimitiveBatch::Customs(range) => scene.customs[range.start + offset]
+            .effect()
+            .map_or_else(DamageRegion::default, |placed| {
+                DamageRegion::painted(&placed.effect.bounds, &placed.clip)
+            }),
+        PrimitiveBatch::Surfaces(_) | PrimitiveBatch::NativeViews(_) => DamageRegion::default(),
+    }
 }
 
 fn sprite_region(
@@ -437,95 +515,316 @@ fn key(seed: u64, primitive: &impl Hash) -> u64 {
     hasher.finish()
 }
 
-/// Covers every primitive that was added, removed or moved in the drawing order.
+fn quad_key(quad: &Quad) -> u64 {
+    let Quad {
+        order: _,
+        border_style,
+        corner_curve,
+        bounds,
+        content_mask,
+        background,
+        border_color,
+        corner_radii,
+        border_widths,
+    } = quad;
+    // The other fields of a solid background are unused.
+    let (fill, gradient) = match background.as_solid() {
+        Some(color) => (color, 0),
+        None => (Hsla::default(), key(1, background)),
+    };
+    Key::new(1)
+        .fields([
+            *border_style as u32,
+            *corner_curve as u32,
+            gradient as u32,
+            (gradient >> 32) as u32,
+        ])
+        .bounds(bounds)
+        .bounds(&content_mask.bounds)
+        .color(&fill)
+        .color(border_color)
+        .floats([
+            corner_radii.top_left.0,
+            corner_radii.top_right.0,
+            corner_radii.bottom_right.0,
+            corner_radii.bottom_left.0,
+        ])
+        .floats([
+            border_widths.top.0,
+            border_widths.right.0,
+            border_widths.bottom.0,
+            border_widths.left.0,
+        ])
+        .0
+}
+
+fn monochrome_sprite_key(sprite: &MonochromeSprite) -> u64 {
+    let MonochromeSprite {
+        order: _,
+        animation,
+        tile,
+        bounds,
+        content_mask,
+        color,
+        transformation,
+    } = sprite;
+    Key::new(4)
+        .tile(tile)
+        .bounds(bounds)
+        .bounds(&content_mask.bounds)
+        .color(color)
+        .transformation(transformation, animation.0)
+        .0
+}
+
+fn subpixel_sprite_key(sprite: &SubpixelSprite) -> u64 {
+    let SubpixelSprite {
+        order: _,
+        pad,
+        tile,
+        bounds,
+        content_mask,
+        color,
+        transformation,
+    } = sprite;
+    Key::new(5)
+        .tile(tile)
+        .bounds(bounds)
+        .bounds(&content_mask.bounds)
+        .color(color)
+        .transformation(transformation, *pad)
+        .0
+}
+
+/// Hashes four fields of a primitive at a time, because a frame has thousands of glyphs.
+struct Key(u64);
+
+impl Key {
+    // The secrets of wyhash. No fields look like them, so neither factor of a product is zero,
+    // which would leave the other one out of the key.
+    const START: u64 = 0xe703_7ed1_a0b4_28db;
+    const SECRET: u64 = 0xa076_1d64_78bd_642f;
+
+    fn new(kind: u64) -> Self {
+        Self(Self::START ^ kind)
+    }
+
+    /// Multiplies the fields and folds the product like wyhash.
+    #[inline(always)]
+    fn fields(self, [a, b, c, d]: [u32; 4]) -> Self {
+        let first = u64::from(a) | u64::from(b) << 32;
+        let second = u64::from(c) | u64::from(d) << 32;
+        let product = u128::from(first ^ self.0) * u128::from(second ^ Self::SECRET);
+        Self(product as u64 ^ (product >> 64) as u64)
+    }
+
+    /// Tells negative zero from zero, which at most redraws a primitive that looks the same.
+    #[inline(always)]
+    fn floats(self, [a, b, c, d]: [f32; 4]) -> Self {
+        self.fields([a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()])
+    }
+
+    #[inline(always)]
+    fn bounds(self, bounds: &Bounds<ScaledPixels>) -> Self {
+        let Bounds { origin, size } = bounds;
+        self.floats([origin.x.0, origin.y.0, size.width.0, size.height.0])
+    }
+
+    #[inline(always)]
+    fn color(self, color: &Hsla) -> Self {
+        self.floats([color.h, color.s, color.l, color.a])
+    }
+
+    #[inline(always)]
+    fn tile(self, tile: &AtlasTile) -> Self {
+        let AtlasTile {
+            texture_id,
+            tile_id,
+            padding,
+            bounds: Bounds { origin, size },
+        } = tile;
+        self.fields([
+            texture_id.index,
+            texture_id.kind as u32,
+            tile_id.0,
+            *padding,
+        ])
+        .fields([
+            origin.x.0 as u32,
+            origin.y.0 as u32,
+            size.width.0 as u32,
+            size.height.0 as u32,
+        ])
+    }
+
+    #[inline(always)]
+    fn transformation(self, transformation: &TransformationMatrix, last: u32) -> Self {
+        let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
+        let [x, y] = transformation.translation;
+        self.floats([xx, xy, yx, yy])
+            .fields([x.to_bits(), y.to_bits(), last, 0])
+    }
+}
+
+/// Fills in the regions of `after` without comparing it with all of `before`.
+fn measure_primitives(
+    before: &[Painted],
+    after: &mut [Painted],
+    mut measure: impl FnMut(usize) -> DamageRegion,
+) {
+    for (index, item) in after.iter_mut().enumerate() {
+        item.region = match before.get(index) {
+            Some(last) if last.key == item.key => last.region,
+            _ => measure(index),
+        };
+    }
+}
+
+/// Covers every primitive that was added, removed or moved in the drawing order, and fills in the
+/// regions of `after`. Only what is new there gets measured.
 ///
 /// Outside these regions, both frames paint the same primitives in the same order.
-fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut(DamageRegion)) {
-    let same = |(before, after): &(&Painted, &Painted)| before.key == after.key;
-    let prefix = before.iter().zip(after).take_while(same).count();
-    let (before, after) = (&before[prefix..], &after[prefix..]);
-    if before.is_empty() && after.is_empty() {
-        return;
+fn changed_primitives(
+    before: &[Painted],
+    after: &mut [Painted],
+    mut measure: impl FnMut(usize) -> DamageRegion,
+    mut add: impl FnMut(DamageRegion),
+) {
+    let mut prefix = 0;
+    for (old, new) in before.iter().zip(after.iter_mut()) {
+        if old.key != new.key {
+            break;
+        }
+        new.region = old.region;
+        prefix += 1;
     }
-    let suffix = before
-        .iter()
-        .rev()
-        .zip(after.iter().rev())
-        .take_while(same)
-        .count();
-    let (before, after) = (
-        &before[..before.len() - suffix],
-        &after[..after.len() - suffix],
-    );
+    let (before, after) = (&before[prefix..], &mut after[prefix..]);
+    let mut suffix = 0;
+    for (old, new) in before.iter().rev().zip(after.iter_mut().rev()) {
+        if old.key != new.key {
+            break;
+        }
+        new.region = old.region;
+        suffix += 1;
+    }
+    let before = &before[..before.len() - suffix];
+    let end = after.len() - suffix;
+    let after = &mut after[..end];
 
     // После отсечения одинаковых краёв два одиночных элемента заведомо различаются.
-    if before.is_empty() || after.is_empty() || (before.len() == 1 && after.len() == 1) {
-        for painted in before.iter().chain(after) {
-            add(painted.region);
-        }
-        return;
-    }
-
-    let mut pairs = matches(before, after);
+    let mut pairs =
+        if before.is_empty() || after.is_empty() || (before.len() == 1 && after.len() == 1) {
+            Vec::new()
+        } else {
+            matches(before, after)
+        };
     let kept = if pairs.is_sorted_by_key(|&(old, _)| old) {
         pairs.as_slice()
     } else {
         longest_increasing(&mut pairs)
     };
-    emit_gaps(before, kept.iter().map(|pair| pair.0), &mut add);
-    emit_gaps(after, kept.iter().map(|pair| pair.1), &mut add);
+    for &(old, new) in kept {
+        after[new].region = before[old].region;
+    }
+    for index in gaps(before.len(), kept.iter().map(|pair| pair.0)) {
+        add(before[index].region);
+    }
+    for index in gaps(after.len(), kept.iter().map(|pair| pair.1)) {
+        let region = measure(prefix + index);
+        after[index].region = region;
+        add(region);
+    }
 }
 
-fn emit_gaps(
-    items: &[Painted],
-    kept: impl Iterator<Item = usize>,
-    add: &mut impl FnMut(DamageRegion),
-) {
+/// The indices below `count` that aren't in `kept`, which grows.
+fn gaps(count: usize, kept: impl Iterator<Item = usize>) -> impl Iterator<Item = usize> {
     let mut start = 0;
-    for index in kept.chain(std::iter::once(items.len())) {
-        for item in &items[start..index] {
-            add(item.region);
-        }
+    kept.chain(std::iter::once(count)).flat_map(move |index| {
+        let gap = start..index;
         start = index + 1;
-    }
+        gap
+    })
 }
 
 /// Pairs equal primitives by their indices, ordered by the index in `after`.
 fn matches(before: &[Painted], after: &[Painted]) -> Vec<(usize, usize)> {
     // Одинаковые ключи сопоставляем в порядке рисования. Обход с конца
     // оставляет в таблице первое вхождение, остальные образуют цепочку.
-    let mut first = FxHashMap::with_capacity_and_hasher(before.len(), Default::default());
+    let mut first = KeyTable::new(before);
     let mut next = Vec::new();
-    let end = before.len();
     for (index, item) in before.iter().enumerate().rev() {
-        if let Some(later) = first.insert(item.key, index) {
+        let slot = first.slot(item.key);
+        let later = std::mem::replace(&mut first.slots[slot], index as u32);
+        if later != KeyTable::FREE {
             // Ссылки нужны только для повторов. Все следующие индексы меньше.
             if next.is_empty() {
-                next.resize(index + 1, end);
+                next.resize(index + 1, KeyTable::FREE);
             }
             next[index] = later;
         }
     }
 
-    let mut pairs = Vec::new();
+    let mut pairs = Vec::with_capacity(before.len().min(after.len()));
     for (new_index, item) in after.iter().enumerate() {
-        if let Some(old_index) = first.get_mut(&item.key)
-            && *old_index != end
-        {
-            pairs.push((*old_index, new_index));
-            *old_index = next.get(*old_index).copied().unwrap_or(end);
+        let slot = first.slot(item.key);
+        let old_index = first.slots[slot];
+        if old_index & KeyTable::PAIRED == 0 {
+            pairs.push((old_index as usize, new_index));
+            first.slots[slot] = match next.get(old_index as usize) {
+                Some(&later) if later != KeyTable::FREE => later,
+                _ => old_index | KeyTable::PAIRED,
+            };
         }
     }
     pairs
 }
 
+/// Finds the first of the equal primitives that has no pair yet.
+///
+/// Keys are hashes already, so their lowest bits choose a slot. If another key has it, the next
+/// slot is tried. At least half of the slots stay free.
+struct KeyTable<'a> {
+    items: &'a [Painted],
+    /// Indices of `items`.
+    slots: Vec<u32>,
+}
+
+impl<'a> KeyTable<'a> {
+    /// Set in the slot of a key whose primitives all have a pair.
+    const PAIRED: u32 = 1 << 31;
+    const FREE: u32 = u32::MAX;
+
+    fn new(items: &'a [Painted]) -> Self {
+        Self {
+            items,
+            slots: vec![Self::FREE; (items.len() * 2).next_power_of_two()],
+        }
+    }
+
+    /// The slot with `key`, or the free one where it belongs.
+    fn slot(&self, key: u64) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut slot = key as usize & mask;
+        while let Some(item) = self.items.get((self.slots[slot] & !Self::PAIRED) as usize)
+            && item.key != key
+        {
+            slot = (slot + 1) & mask;
+        }
+        slot
+    }
+}
+
 /// The longest subsequence of `pairs` whose first indices increase.
 fn longest_increasing(pairs: &mut [(usize, usize)]) -> &[(usize, usize)] {
     // `tails[n]` is the pair that ends the best subsequence of `n + 1` pairs so far.
-    let mut tails: Vec<usize> = Vec::new();
+    let mut tails: Vec<usize> = Vec::with_capacity(pairs.len());
     let mut previous = Vec::with_capacity(pairs.len());
     for (index, pair) in pairs.iter().enumerate() {
-        let length = tails.partition_point(|&tail| pairs[tail].0 < pair.0);
+        // Most pairs come after all the ones before them.
+        let length = match tails.last() {
+            Some(&tail) if pairs[tail].0 < pair.0 => tails.len(),
+            _ => tails.partition_point(|&tail| pairs[tail].0 < pair.0),
+        };
         previous.push(if length == 0 {
             usize::MAX
         } else {
@@ -558,7 +857,12 @@ fn repainted_tiles(scene: &Scene, atlas: &AtlasChanges, damage: impl FnMut(Damag
     if let Some(touches) = atlas.tile_filter(count) {
         visit_repainted_tiles(scene, touches, damage);
     } else {
-        visit_repainted_tiles(scene, |tile| atlas.touches(tile), damage);
+        // New tiles are often next to each other, and away from most of the ones in use.
+        let written = atlas.written_area();
+        let touches = |tile: &AtlasTile| {
+            written.is_none_or(|area| area.intersects(&tile.bounds)) && atlas.touches(tile)
+        };
+        visit_repainted_tiles(scene, touches, damage);
     }
 }
 
@@ -596,6 +900,7 @@ fn visit_repainted_tiles(
 mod tests {
     use super::*;
     use crate::{BackdropEffect, EffectImage, test_effects};
+    use gpui_util::collections::FxHashMap;
     use std::rc::Rc;
 
     const TARGET: FrameTarget = FrameTarget {
@@ -922,6 +1227,432 @@ mod tests {
     }
 
     #[test]
+    fn regions_round_like_the_math_library() {
+        let edges = [
+            0.,
+            0.4,
+            0.5,
+            1.,
+            7.999_999_5,
+            8_388_607.5,
+            16_777_216.,
+            2e9,
+            2147483648.,
+            3e9,
+            f32::INFINITY,
+        ];
+        for value in edges
+            .into_iter()
+            .flat_map(|edge| [edge, -edge])
+            .chain([f32::NAN])
+        {
+            assert_eq!(floor(value), value.floor() as i32, "{value}");
+            assert_eq!(ceil(value), value.ceil() as i32, "{value}");
+        }
+    }
+
+    #[test]
+    fn regions_of_clipped_and_whole_primitives_are_measured_alike() {
+        let spans = [
+            (0., 10.),
+            (2.25, 5.5),
+            (-3.5, 40.),
+            (9.75, 0.),
+            (4., -1.),
+            (10., 0.1),
+            (0.1, 9.9),
+            (f32::NAN, 3.),
+            (1e9, 1e9),
+        ];
+        let bounds = |(x, width): (f32, f32), (y, height): (f32, f32)| {
+            Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                crate::size(ScaledPixels(width), ScaledPixels(height)),
+            )
+        };
+        for (x, y, mask_x, mask_y) in itertools::iproduct!(spans, spans, spans, spans) {
+            let (bounds, mask) = (bounds(x, y), bounds(mask_x, mask_y));
+            let clipped = bounds.intersect(&mask);
+            let expected = if clipped.is_empty() {
+                DamageRegion::default()
+            } else {
+                region(
+                    (clipped.left().0.floor() as i32).saturating_sub(1),
+                    (clipped.top().0.floor() as i32).saturating_sub(1),
+                    (clipped.right().0.ceil() as i32).saturating_add(1),
+                    (clipped.bottom().0.ceil() as i32).saturating_add(1),
+                )
+            };
+            assert_eq!(
+                DamageRegion::painted(&bounds, &ContentMask { bounds: mask }),
+                expected,
+                "{bounds:?} in {mask:?}"
+            );
+        }
+    }
+
+    fn sprite_tile(kind: crate::AtlasTextureKind) -> AtlasTile {
+        AtlasTile {
+            texture_id: crate::AtlasTextureId { index: 0, kind },
+            tile_id: crate::TileId(0),
+            padding: 0,
+            bounds: Bounds::default(),
+        }
+    }
+
+    fn monochrome_sprite(x: f32, y: f32) -> MonochromeSprite {
+        MonochromeSprite {
+            order: 0,
+            animation: Default::default(),
+            tile: sprite_tile(crate::AtlasTextureKind::Monochrome),
+            bounds: quad(x, y).bounds,
+            content_mask: quad(x, y).content_mask,
+            color: crate::black(),
+            transformation: TransformationMatrix::unit(),
+        }
+    }
+
+    fn subpixel_sprite(x: f32, y: f32) -> SubpixelSprite {
+        SubpixelSprite {
+            order: 0,
+            pad: 0,
+            tile: sprite_tile(crate::AtlasTextureKind::Subpixel),
+            bounds: quad(x, y).bounds,
+            content_mask: quad(x, y).content_mask,
+            color: crate::black(),
+            transformation: TransformationMatrix::unit(),
+        }
+    }
+
+    /// Checks that the keys of a primitive and of all its variants differ.
+    fn assert_distinct<T: Copy + std::fmt::Debug>(
+        base: T,
+        key: impl Fn(&T) -> u64,
+        changes: &[fn(&mut T)],
+    ) {
+        let mut keys = FxHashMap::default();
+        keys.insert(key(&base), base);
+        for change in changes {
+            let mut variant = base;
+            change(&mut variant);
+            let same = keys.insert(key(&variant), variant);
+            assert!(same.is_none(), "{variant:?} has the key of {same:?}");
+        }
+    }
+
+    #[test]
+    fn quad_keys_depend_on_all_that_is_drawn() {
+        use crate::{
+            BorderStyle, CornerCurve, checkerboard, linear_color_stop, linear_gradient, red, white,
+        };
+
+        let gradient = |angle, end| {
+            linear_gradient(
+                angle,
+                linear_color_stop(red(), 0.),
+                linear_color_stop(end, 1.),
+            )
+        };
+        let plain = quad(3., 5.);
+        let moved = Quad { order: 7, ..plain };
+        assert_eq!(quad_key(&plain), quad_key(&moved));
+        for background in [red().into(), gradient(0., white()), checkerboard(red(), 4.)] {
+            for border_style in [BorderStyle::Solid, BorderStyle::Dashed] {
+                for corner_curve in [CornerCurve::Circular, CornerCurve::Continuous] {
+                    assert_distinct(
+                        Quad {
+                            background,
+                            border_style,
+                            corner_curve,
+                            ..plain
+                        },
+                        quad_key,
+                        &[
+                            |quad| {
+                                quad.border_style = match quad.border_style {
+                                    BorderStyle::Solid => BorderStyle::Dashed,
+                                    BorderStyle::Dashed => BorderStyle::Solid,
+                                }
+                            },
+                            |quad| {
+                                quad.corner_curve = match quad.corner_curve {
+                                    CornerCurve::Circular => CornerCurve::Continuous,
+                                    CornerCurve::Continuous => CornerCurve::Circular,
+                                }
+                            },
+                            |quad| quad.bounds.origin.x.0 += 1.,
+                            |quad| quad.bounds.origin.y.0 += 1.,
+                            |quad| quad.bounds.size.width.0 += 1.,
+                            |quad| quad.bounds.size.height.0 += 1.,
+                            |quad| quad.content_mask.bounds.origin.x.0 += 1.,
+                            |quad| quad.content_mask.bounds.origin.y.0 += 1.,
+                            |quad| quad.content_mask.bounds.size.width.0 += 1.,
+                            |quad| quad.content_mask.bounds.size.height.0 += 1.,
+                            |quad| quad.background = white().into(),
+                            |quad| quad.background = checkerboard(white(), 4.),
+                            |quad| quad.background = checkerboard(white(), 5.),
+                            |quad| {
+                                quad.background = linear_gradient(
+                                    1.,
+                                    linear_color_stop(red(), 0.),
+                                    linear_color_stop(red(), 1.),
+                                )
+                            },
+                            |quad| {
+                                quad.background = linear_gradient(
+                                    1.,
+                                    linear_color_stop(red(), 0.),
+                                    linear_color_stop(red(), 0.5),
+                                )
+                            },
+                            |quad| quad.border_color = red(),
+                            |quad| quad.corner_radii.top_left.0 = 1.,
+                            |quad| quad.corner_radii.top_right.0 = 1.,
+                            |quad| quad.corner_radii.bottom_right.0 = 1.,
+                            |quad| quad.corner_radii.bottom_left.0 = 1.,
+                            |quad| quad.border_widths.top.0 = 1.,
+                            |quad| quad.border_widths.right.0 = 1.,
+                            |quad| quad.border_widths.bottom.0 = 1.,
+                            |quad| quad.border_widths.left.0 = 1.,
+                        ],
+                    );
+                }
+            }
+        }
+    }
+
+    macro_rules! sprite_changes {
+        ($sprite:ty, $extra:expr) => {
+            &[
+                $extra,
+                |sprite: &mut $sprite| sprite.tile.texture_id.index += 1,
+                |sprite| sprite.tile.texture_id.kind = crate::AtlasTextureKind::Polychrome,
+                |sprite| sprite.tile.tile_id.0 += 1,
+                |sprite| sprite.tile.padding += 1,
+                |sprite| sprite.tile.bounds.origin.x.0 += 1,
+                |sprite| sprite.tile.bounds.origin.y.0 += 1,
+                |sprite| sprite.tile.bounds.size.width.0 += 1,
+                |sprite| sprite.tile.bounds.size.height.0 += 1,
+                |sprite| sprite.bounds.origin.x.0 += 1.,
+                |sprite| sprite.bounds.origin.y.0 += 1.,
+                |sprite| sprite.bounds.size.width.0 += 1.,
+                |sprite| sprite.bounds.size.height.0 += 1.,
+                |sprite| sprite.content_mask.bounds.origin.x.0 += 1.,
+                |sprite| sprite.content_mask.bounds.origin.y.0 += 1.,
+                |sprite| sprite.content_mask.bounds.size.width.0 += 1.,
+                |sprite| sprite.content_mask.bounds.size.height.0 += 1.,
+                |sprite| sprite.color.h += 0.5,
+                |sprite| sprite.color.s += 0.5,
+                |sprite| sprite.color.l += 0.5,
+                |sprite| sprite.color.a -= 0.5,
+                |sprite| sprite.transformation.rotation_scale[0][0] += 0.5,
+                |sprite| sprite.transformation.rotation_scale[0][1] += 0.5,
+                |sprite| sprite.transformation.rotation_scale[1][0] += 0.5,
+                |sprite| sprite.transformation.rotation_scale[1][1] += 0.5,
+                |sprite| sprite.transformation.translation[0] += 0.5,
+                |sprite| sprite.transformation.translation[1] += 0.5,
+            ]
+        };
+    }
+
+    #[test]
+    fn sprite_keys_depend_on_all_that_is_drawn() {
+        let monochrome = monochrome_sprite(3., 5.);
+        let subpixel = subpixel_sprite(3., 5.);
+        assert_eq!(
+            monochrome_sprite_key(&monochrome),
+            monochrome_sprite_key(&MonochromeSprite {
+                order: 7,
+                ..monochrome
+            })
+        );
+        assert_eq!(
+            subpixel_sprite_key(&subpixel),
+            subpixel_sprite_key(&SubpixelSprite {
+                order: 7,
+                ..subpixel
+            })
+        );
+        // The kinds of primitives are small numbers as well, and must not cancel an index out.
+        for index in 0..9 {
+            let mut monochrome = monochrome;
+            monochrome.tile.texture_id.index = index;
+            assert_distinct(
+                monochrome,
+                monochrome_sprite_key,
+                sprite_changes!(MonochromeSprite, |sprite| sprite.animation.0 = 0),
+            );
+            let mut subpixel = subpixel;
+            subpixel.tile.texture_id.index = index;
+            assert_distinct(
+                subpixel,
+                subpixel_sprite_key,
+                sprite_changes!(SubpixelSprite, |sprite| sprite.pad += 1),
+            );
+        }
+    }
+
+    #[test]
+    fn a_primitive_of_any_kind_is_damaged_where_it_is_after_others_come_before_it() {
+        use crate::{PaintedPath, PathBuilder, Primitive, px, size};
+
+        const CELL: f32 = 20.;
+        let target = FrameTarget {
+            width: 200,
+            ..TARGET
+        };
+        let effect_image = test_effects::green_image();
+        let primitive = |kind: usize, column: usize| -> Primitive {
+            let x = column as f32 * CELL;
+            let quad = quad(x, 10.);
+            let Quad {
+                bounds,
+                content_mask,
+                ..
+            } = quad;
+            match kind {
+                0 => quad.into(),
+                1 => Shadow {
+                    order: 0,
+                    blur_radius: ScaledPixels(0.),
+                    bounds,
+                    corner_radii: Default::default(),
+                    content_mask,
+                    color: crate::black(),
+                    shape_bounds: bounds,
+                    shape_corner_radii: Default::default(),
+                    inset: false.into(),
+                    corner_curve: Default::default(),
+                    pad: 0,
+                }
+                .into(),
+                2 => Underline {
+                    order: 0,
+                    wave_thickness: ScaledPixels(1.),
+                    bounds,
+                    content_mask,
+                    color: crate::black(),
+                    thickness: ScaledPixels(1.),
+                    wavy: false.into(),
+                }
+                .into(),
+                3 => monochrome_sprite(x, 10.).into(),
+                4 => subpixel_sprite(x, 10.).into(),
+                5 => PolychromeSprite {
+                    order: 0,
+                    corner_curve: Default::default(),
+                    pad: 0,
+                    tile: sprite_tile(crate::AtlasTextureKind::Polychrome),
+                    grayscale: false.into(),
+                    opacity: 1.,
+                    bounds,
+                    content_mask,
+                    corner_radii: Default::default(),
+                }
+                .into(),
+                6 => {
+                    let mut builder = PathBuilder::fill();
+                    builder.move_to(point(px(x), px(10.)));
+                    builder.line_to(point(px(x + 10.), px(10.)));
+                    builder.line_to(point(px(x), px(20.)));
+                    builder.close();
+                    let mask = ContentMask {
+                        bounds: Bounds::new(point(px(x), px(10.)), size(px(10.), px(10.))),
+                    };
+                    let path = builder.build().expect("a closed triangle");
+                    PaintedPath::new(path, 1., mask, crate::black().into()).into()
+                }
+                _ => {
+                    let effect = test_effects::image_over(
+                        effect_image.clone(),
+                        [x, 10., 10., 10.],
+                        [200, 100],
+                    );
+                    PaintCustom::backdrop_effect(Rc::new(effect), content_mask).into()
+                }
+            }
+        };
+        let region_of = |column: usize| {
+            let left = (column as f32 * CELL) as i32;
+            region((left - 1).max(0), 9, left + 11, 21)
+        };
+        let count = 8;
+        let frame = |kinds: &[(usize, usize)]| {
+            let mut scene = Scene::default();
+            for &(kind, column) in kinds {
+                scene.insert_primitive(primitive(kind, column));
+            }
+            scene.finish();
+            scene
+        };
+        let atlas = AtlasChanges::default();
+        let all = (0..count).map(|kind| (kind, kind)).collect::<Vec<_>>();
+        for kind in 0..count {
+            let mut damage = FrameDamage::default();
+            damage.advance(&frame(&all), &atlas, target, 1);
+            assert!(
+                damage
+                    .advance(&frame(&all), &atlas, target, 1)
+                    .bounds
+                    .is_empty()
+            );
+
+            // Another one of each kind moves all the others in the drawing order.
+            let mut more = vec![(0, 9), (3, 9), (6, 9)];
+            more.extend(&all);
+            assert_eq!(
+                damage.advance(&frame(&more), &atlas, target, 1).bounds,
+                region_of(9)
+            );
+
+            let mut fewer = more.clone();
+            fewer.retain(|&item| item != (kind, kind));
+            assert_eq!(
+                damage.advance(&frame(&fewer), &atlas, target, 1).bounds,
+                region_of(kind),
+                "kind {kind}"
+            );
+            assert_eq!(
+                damage.advance(&frame(&more), &atlas, target, 1).bounds,
+                region_of(kind),
+                "kind {kind}"
+            );
+
+            // A frame that is drawn in full knows its regions as well.
+            damage.advance(&frame(&more), &AtlasChanges::Everything, target, 1);
+            damage.advance(&frame(&all), &AtlasChanges::Everything, target, 1);
+            damage.advance(&frame(&more), &atlas, TARGET, 1);
+            damage.advance(&frame(&all), &atlas, target, 1);
+            fewer = all.clone();
+            fewer.remove(kind);
+            assert_eq!(
+                damage.advance(&frame(&fewer), &atlas, target, 1).bounds,
+                region_of(kind),
+                "kind {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn keys_that_want_the_same_slot_are_told_apart() {
+        for shift in [0, 3, 32, 60] {
+            let painted = |key: u64| Painted {
+                key: key << shift | key >> 60,
+                region: DamageRegion::default(),
+            };
+            let before = [5, 1, 9, 13, 5, 2, 1, 5, 7, 3].map(painted);
+            let after = [1, 6, 5, 5, 13, 9, 5, 5, 1, 1, 8, 3, 7].map(painted);
+            let mut free = before.iter().map(|item| Some(item.key)).collect::<Vec<_>>();
+            let expected = after.iter().enumerate().filter_map(|(new, item)| {
+                let old = free.iter().position(|key| *key == Some(item.key))?;
+                free[old] = None;
+                Some((old, new))
+            });
+            assert_eq!(matches(&before, &after), expected.collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
     fn reordered_duplicates_emit_old_gaps_before_new_gaps() {
         let painted = |key| Painted {
             key,
@@ -930,8 +1661,21 @@ mod tests {
         let before = [0, 1, 2, 1, 3, 4, 5, 6, 9].map(painted);
         let after = [0, 7, 2, 1, 1, 4, 8, 6, 9].map(painted);
         let mut changed = Vec::new();
-        changed_primitives(&before, &after, |area| changed.push(area.left));
+        let mut measured = after.map(|item| Painted {
+            region: DamageRegion::default(),
+            ..item
+        });
+        changed_primitives(
+            &before,
+            &mut measured,
+            |index| after[index].region,
+            |area| changed.push(area.left),
+        );
         assert_eq!(changed, [2, 3, 5, 7, 2, 8]);
+        assert_eq!(
+            measured.map(|item| item.region),
+            after.map(|item| item.region)
+        );
     }
 
     #[test]
@@ -1210,7 +1954,13 @@ mod tests {
         let order = |keys: &[u64]| keys.iter().copied().map(painted).collect::<Vec<_>>();
         let changed = |before: &[u64], after: &[u64]| {
             let mut damage = Damage::default();
-            changed_primitives(&order(before), &order(after), |rect| damage.add(rect));
+            let after = order(after);
+            changed_primitives(
+                &order(before),
+                &mut after.clone(),
+                |index| after[index].region,
+                |rect| damage.add(rect),
+            );
             damage.bounds
         };
         assert_eq!(

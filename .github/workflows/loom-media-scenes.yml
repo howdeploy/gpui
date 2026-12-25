@@ -12,9 +12,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 85
     env:
-      BASE: eb7dd47ca464756e24135b34e3f728e9c32d8d53
-      PRODUCT: 68f77c2512b545965b05fb3d881c1c05438c8fe3
-      LOOM_HOST_CAPTURE: '0'
+      BASE: 95fc0dc0df39b43ae82b2a68bb2f8784b8a8d73a
+      PRODUCT: ${{ github.sha }}
+      LOOM_HOST_CAPTURE: '1'
       LOOM_HOST_AVX2: '0'
       CARGO_PROFILE_RELEASE_LTO: 'false'
       CARGO_TERM_COLOR: never
@@ -47,7 +47,7 @@ jobs:
           git -C gpui switch --detach "$BASE"
           git -C engine apply --unidiff-zero "$RUNNER_TEMP/probe/local.patch"
           cd engine/Devkit/gpui
-          cargo metadata --format-version 1 --features desktop > "$RUNNER_TEMP/dep.json"
+          cargo metadata --format-version 1 --features capture > "$RUNNER_TEMP/dep.json"
           jq -e '.packages[] | select(.name == "gpui_renderer_cpu") | .manifest_path | endswith("/gpui/crates/gpui_renderer_cpu/Cargo.toml")' "$RUNNER_TEMP/dep.json"
           cd ../desktop
           ./package.sh

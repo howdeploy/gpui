@@ -31,7 +31,8 @@ use url::Url;
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
 use crate::linux::{
-    Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
+    Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, fallback_backend,
+    select_backend,
     system_notifications::{AppIdentity, SystemNotificationState},
 };
 use gpui::{
@@ -419,7 +420,7 @@ impl LinuxPlatform {
             .borrow_mut()
             .take()
             .unwrap_or_default();
-        let (request, startup) = match self.initial_windowing.borrow_mut().take() {
+        let (request, startup, detected) = match self.initial_windowing.borrow_mut().take() {
             Some(request) => (
                 request,
                 StartupEnvironment {
@@ -428,9 +429,19 @@ impl LinuxPlatform {
                     #[cfg(feature = "wayland")]
                     wayland_socket: None,
                 },
+                false,
             ),
-            None => (WindowingRequest::Windowed(detect_environment()), startup),
+            None => (
+                WindowingRequest::Windowed(detect_environment()),
+                startup,
+                true,
+            ),
         };
+        // A socket that the parent opened is used up by one attempt, and was chosen on purpose.
+        #[cfg(feature = "wayland")]
+        let may_fall_back = detected && startup.wayland_socket.is_none();
+        #[cfg(not(feature = "wayland"))]
+        let may_fall_back = detected;
         let backend = match &request {
             WindowingRequest::Headless => None,
             WindowingRequest::Windowed(environment) => {
@@ -446,9 +457,19 @@ impl LinuxPlatform {
         };
         match backend {
             Some((backend, environment)) => {
-                let connection = self
-                    .connect(backend, environment, startup)
-                    .unwrap_or_else(|error| panic!("{error:#}"));
+                let connection = match self.connect(backend, environment, startup) {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        let fallback = fallback_backend(self.allowed_modes, environment, backend)
+                            .filter(|_| may_fall_back);
+                        let Some(fallback) = fallback else {
+                            panic!("{error:#}");
+                        };
+                        log::warn!("{error:#}, trying the other display server");
+                        self.connect(fallback, environment, StartupEnvironment::default())
+                            .unwrap_or_else(|second| panic!("{error:#}\n{second:#}"))
+                    }
+                };
                 self.replace_connection(connection);
             }
             None => assert!(
@@ -635,6 +656,16 @@ impl Drop for LinuxPlatform {
         #[cfg(feature = "x11")]
         crate::linux::wait_for_clipboard_handovers();
     }
+}
+
+/// The local file that a file dialog returned, or `None` for a location that isn't one.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn file_picker_path(uri: &ashpd::Uri) -> Option<PathBuf> {
+    let url = Url::parse(uri.as_str()).ok()?;
+    // `Url::to_file_path` ignores the scheme and would turn `trash:///a.txt` into `/a.txt`.
+    (url.scheme() == "file" && !url.path().contains("%00"))
+        .then(|| url.to_file_path().ok())
+        .flatten()
 }
 
 impl Platform for LinuxPlatform {
@@ -929,8 +960,7 @@ impl Platform for LinuxPlatform {
                         response
                             .uris()
                             .iter()
-                            .filter_map(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
-                            .filter_map(|uri: url::Url| uri.to_file_path().ok())
+                            .filter_map(file_picker_path)
                             .collect::<Vec<_>>(),
                     )),
                     Err(error) if file_picker_response_was_cancelled(&error) => Ok(None),
@@ -948,6 +978,13 @@ impl Platform for LinuxPlatform {
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         let (done_tx, done_rx) = oneshot::channel();
+
+        if directory.as_os_str().as_encoded_bytes().contains(&0)
+            || suggested_name.is_some_and(|name| name.contains('\0'))
+        {
+            let _ = done_tx.send(Err(anyhow!("Save paths cannot contain a NUL byte")));
+            return done_rx;
+        }
 
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
         let _ = (done_tx.send(Ok(None)), directory, suggested_name);
@@ -990,11 +1027,7 @@ impl Platform for LinuxPlatform {
                     };
 
                     let result = match request.response() {
-                        Ok(response) => Ok(response
-                            .uris()
-                            .first()
-                            .and_then(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
-                            .and_then(|uri: url::Url| uri.to_file_path().ok())),
+                        Ok(response) => Ok(response.uris().first().and_then(file_picker_path)),
                         Err(error) if file_picker_response_was_cancelled(&error) => Ok(None),
                         Err(e) => Err(e.into()),
                     };
@@ -1215,6 +1248,7 @@ impl Platform for LinuxPlatform {
         self.connection
             .borrow()
             .read_clipboard(kind, &self.clipboard_image_preferences.borrow())
+            .map(normalize_clipboard_text)
     }
 
     fn add_recent_document(&self, _path: &Path) {}
@@ -1662,6 +1696,18 @@ fn quoted_value_eq_ignore_ascii_case(raw_value: &str, expected: &str) -> bool {
         }
     }
     !escaped && expected_bytes.next().is_none()
+}
+
+/// Removes the byte order mark that some applications put before plain text. Metadata refers to the
+/// text as it is, so text with metadata keeps it.
+fn normalize_clipboard_text(mut item: ClipboardItem) -> ClipboardItem {
+    if let [gpui::ClipboardEntry::String(text)] = item.entries.as_mut_slice()
+        && text.metadata.is_none()
+        && text.text.starts_with('\u{feff}')
+    {
+        text.text.remove(0);
+    }
+    item
 }
 
 #[cfg(any(feature = "x11", feature = "wayland"))]
@@ -3439,6 +3485,50 @@ mod tests {
             assert_eq!(bytes, payload);
         }
     }
+
+    #[test]
+    fn clipboard_text_strips_only_the_initial_byte_order_mark() {
+        for (received, expected) in [
+            ("\u{feff}https://t.me/telegram", "https://t.me/telegram"),
+            ("\u{feff}\u{feff}ёж", "\u{feff}ёж"),
+            ("a\u{feff}b", "a\u{feff}b"),
+            ("", ""),
+        ] {
+            let plain = ClipboardItem::new_string(received.into());
+            assert_eq!(
+                normalize_clipboard_text(plain),
+                ClipboardItem::new_string(expected.into())
+            );
+            let tagged = ClipboardItem::new_string_with_json_metadata(received.into(), vec![3]);
+            assert_eq!(normalize_clipboard_text(tagged.clone()), tagged);
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn file_pickers_return_local_files_only() {
+        let path = |uri| file_picker_path(&ashpd::Uri::parse(uri).unwrap());
+        assert_eq!(path("file:///tmp/a%20b"), Some(PathBuf::from("/tmp/a b")));
+        assert_eq!(path("file:///tmp/%2500"), Some(PathBuf::from("/tmp/%00")));
+        for uri in [
+            "trash:///tmp/a",
+            "sftp://localhost/tmp/a",
+            "file://server/tmp/a",
+            "file:///tmp/a%00b",
+        ] {
+            assert_eq!(path(uri), None, "{uri}");
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn file_picker_rejects_invalid_save_paths_before_opening_the_dialog() {
+        let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+        for (directory, name) in [("/tmp/a\0b", None), ("/tmp", Some("a\0b"))] {
+            let mut reply = platform.prompt_for_new_path(Path::new(directory), name);
+            assert!(matches!(reply.try_recv(), Ok(Some(Err(_)))));
+        }
+    }
 }
 
 #[cfg(all(test, feature = "wayland"))]
@@ -3875,6 +3965,37 @@ mod display_mode_tests {
                 }
             });
         assert!(completed.get(), "scenario did not complete");
+    }
+
+    #[cfg(all(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn a_wayland_display_without_a_compositor_leaves_the_x_server_to_the_app() {
+        const MISSING_X11_DISPLAY: &str = "gpui-nonexistent-x11-display:999999";
+        let connect = |modes, wayland: Option<&str>| {
+            let platform = LinuxPlatform::new(modes);
+            platform.startup_environment.borrow_mut().take();
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                platform.connect_initially_with(|| GraphicalEnvironment {
+                    wayland_display: wayland.map(Into::into),
+                    x11_display: Some(MISSING_X11_DISPLAY.into()),
+                    ..GraphicalEnvironment::default()
+                });
+            }))
+            .expect_err("neither display server exists");
+            panic.downcast_ref::<String>().cloned().unwrap_or_default()
+        };
+
+        let both = connect(WindowingModes::all(), Some(MISSING_WAYLAND_DISPLAY));
+        assert!(
+            both.contains("failed to connect to Wayland compositor"),
+            "{both}"
+        );
+        assert!(both.contains("failed to connect to X server"), "{both}");
+
+        let only_wayland = connect(WindowingModes::WAYLAND, Some(MISSING_WAYLAND_DISPLAY));
+        assert!(!only_wayland.contains("X server"), "{only_wayland}");
+        let only_x11 = connect(WindowingModes::all(), None);
+        assert!(!only_x11.contains("Wayland"), "{only_x11}");
     }
 
     #[cfg(feature = "wayland")]

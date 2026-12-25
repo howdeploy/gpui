@@ -1,4 +1,4 @@
-use gpui::{Empty, WindowHandle, WindowId};
+use gpui::{Empty, InputHandler, TextInputStateChange, UTF16Selection, WindowHandle, WindowId};
 
 use super::*;
 use crate::linux::wayland::client::test_client::TestClient;
@@ -57,6 +57,7 @@ impl WaylandWindow {
             globals,
             renderer: None,
             is_bgr: false,
+            has_horizontal_subpixels: true,
             is_movable: true,
             bounds,
             pending_client_resize: None,
@@ -699,4 +700,165 @@ fn the_compositor_paces_frames_that_draw_nothing() {
         client.emit(requested[frame - 1][0], wl_callback::EVT_DONE_OPCODE, &[0]);
     }
     assert_eq!(frames.get(), 4);
+}
+
+struct Field {
+    name: &'static str,
+    typed: Rc<RefCell<Vec<String>>>,
+    on_edit: Option<Box<dyn FnOnce()>>,
+}
+
+impl InputHandler for Field {
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut gpui::Window,
+        _: &mut gpui::App,
+    ) -> Option<UTF16Selection> {
+        None
+    }
+
+    fn marked_text_range(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::App,
+    ) -> Option<std::ops::Range<usize>> {
+        None
+    }
+
+    fn text_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut gpui::Window,
+        _: &mut gpui::App,
+    ) -> Option<String> {
+        None
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut gpui::Window,
+        _: &mut gpui::App,
+    ) {
+        self.typed
+            .borrow_mut()
+            .push(format!("{} {text}", self.name));
+        if let Some(on_edit) = self.on_edit.take() {
+            on_edit();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        _: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut gpui::Window,
+        _: &mut gpui::App,
+    ) {
+    }
+
+    fn unmark_text(&mut self, _: &mut gpui::Window, _: &mut gpui::App) {}
+
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut gpui::Window,
+        _: &mut gpui::App,
+    ) -> Option<Bounds<Pixels>> {
+        None
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut gpui::Window,
+        _: &mut gpui::App,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+/// An edit can redraw the window, which takes the handler of the focused field and sets it again.
+#[gpui::test]
+fn text_goes_to_the_field_that_an_edit_focused(cx: &mut gpui::TestAppContext) {
+    #[derive(Clone, Copy, Debug)]
+    enum Focus {
+        Stays,
+        Moves,
+        Leaves,
+    }
+
+    let client = TestClient::connect();
+    let test_window = cx.add_window(|_, _| Empty);
+    for composed in [true, false] {
+        for (focus, second) in [
+            (Focus::Stays, &["search b"][..]),
+            (Focus::Moves, &["message b"]),
+            (Focus::Leaves, &[]),
+        ] {
+            let window = Rc::new(RefCell::new(client.open_window()));
+            let typed = Rc::new(RefCell::new(Vec::new()));
+            let mut handler = |name, on_edit| {
+                let field = Box::new(Field {
+                    name,
+                    typed: typed.clone(),
+                    on_edit,
+                });
+                test_window
+                    .update(cx, |_, window, cx| {
+                        PlatformInputHandler::new(window.to_async(cx), field)
+                    })
+                    .unwrap()
+            };
+            let message = handler("message", None);
+            let on_edit = Box::new({
+                let window = window.clone();
+                move || {
+                    let mut window = window.borrow_mut();
+                    match focus {
+                        Focus::Stays => {}
+                        Focus::Moves => {
+                            window.take_input_handler();
+                            window.set_input_handler(message);
+                        }
+                        Focus::Leaves => {
+                            window.take_input_handler();
+                            window.text_input_state_changed(TextInputStateChange::FocusLost);
+                        }
+                    }
+                }
+            });
+            let search = handler("search", Some(on_edit));
+            window.borrow_mut().set_input_handler(search);
+
+            let state = window.borrow().0.clone();
+            let type_text = |text: &str| {
+                if composed {
+                    state.handle_ime(ImeInput::InsertText(text.into()));
+                } else {
+                    state.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke {
+                            key: text.into(),
+                            key_char: Some(text.into()),
+                            ..Default::default()
+                        },
+                        is_held: false,
+                        prefer_character_input: false,
+                    }));
+                }
+            };
+            type_text("a");
+            type_text("b");
+            let expected = [&["search a"], second].concat();
+            assert_eq!(
+                *typed.borrow(),
+                expected,
+                "composed: {composed}, focus {focus:?}"
+            );
+        }
+    }
 }

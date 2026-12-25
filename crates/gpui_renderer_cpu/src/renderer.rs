@@ -15,7 +15,7 @@ use crate::{
 
 /// Draws scenes on the processor.
 ///
-/// It keeps no pixels: the caller owns the memory of its window and passes it to
+/// The caller owns the memory of its window and passes it to
 /// [`draw`](Self::draw). On platforms without GPUI frame damage tracking, mixed
 /// scenes are drawn in full and only single-buffered quad scenes update incrementally.
 #[derive(Default)]
@@ -436,6 +436,40 @@ mod tests {
     }
 
     #[test]
+    fn scaling_a_crop_gives_the_same_pixels_on_the_next_frame() -> Result<()> {
+        let mut renderer = CpuRenderer::default();
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(image_key(1), &mut || {
+                let extent = size(DevicePixels(100), DevicePixels(90));
+                let pixels: Vec<u8> = (0..9000)
+                    .flat_map(|i| [i as u8, (i / 100) as u8, 0, 255])
+                    .collect();
+                Ok(Some((extent, pixels.into())))
+            })?
+            .context("the atlas has no tile")?;
+        let mut draw = |mut tile: AtlasTile, x| {
+            tile.bounds.size.width = DevicePixels(80);
+            let picture = scene([image(tile, square(x, -5., 43.))]);
+            let mut pixels = vec![0; SIDE * SIDE];
+            renderer.forget();
+            renderer.draw(&picture, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+            pixels
+        };
+        let fractional = draw(tile, 1.25);
+        let first = draw(tile, 1.);
+        assert_ne!(fractional, first);
+        assert_eq!(draw(tile, 1.), first);
+        assert_eq!(draw(tile, 1.25), fractional);
+        let mut other = tile;
+        other.bounds.origin.x += DevicePixels(17);
+        let second = draw(other, 1.);
+        assert_ne!(first, second);
+        assert_eq!(draw(other, 1.), second);
+        Ok(())
+    }
+
+    #[test]
     fn scrolling_reuses_the_small_picture_only_while_the_tile_is_live() -> Result<()> {
         let mut renderer = CpuRenderer::default();
         let atlas = renderer.sprite_atlas().clone();
@@ -472,8 +506,7 @@ mod tests {
             assert_eq!(pixels[y * SIDE], 0xffff_0000);
         }
         let bytes = atlas.texture_bytes(photo.texture_id);
-        assert!(bytes > original, "the resized image should be reused");
-        assert!(bytes <= original + 52 * 50 * 4);
+        assert_eq!(bytes, original + 50 * 50 * 4);
 
         atlas.remove(&image_key(1));
         assert_eq!(atlas.texture_bytes(photo.texture_id), 0);
@@ -649,6 +682,27 @@ mod tests {
                 let pixel = corner_over(background, &mut renderer, &scene);
                 assert_eq!(pixel, expected, "{pixel:#x} instead of {expected:#x}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_premultiplied_picture_adds_the_light_above_its_alpha() -> Result<()> {
+        let mut renderer = CpuRenderer::default();
+        let bounds = square(0.0, 0.0, 4.0);
+        let glow = insert(&renderer, image_key(1), &[51, 102, 153, 51])?;
+        let Primitive::PolychromeSprite(sprite) = image(glow, bounds) else {
+            unreachable!("an image is a polychrome sprite");
+        };
+        let scene = scene([Primitive::from(sprite.with_premultiplied_alpha())]);
+        for (background, expected) in [
+            (0xff00_0000, 0xff99_6633),
+            (0xff80_8080, 0xffff_cc99),
+            // The sum stops at white.
+            (0xffff_ffff, 0xffff_ffff),
+        ] {
+            let pixel = corner_over(background, &mut renderer, &scene);
+            assert_eq!(pixel, expected, "{pixel:#x} instead of {expected:#x}");
         }
         Ok(())
     }

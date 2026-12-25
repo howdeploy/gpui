@@ -1,13 +1,18 @@
+mod plain_text;
 mod simple_text;
 
 use std::{
     borrow::Cow,
+    cell::Cell,
     ffi::{c_uint, c_void},
     hash::{Hash, Hasher},
     mem::ManuallyDrop,
     ops::Deref,
     ptr, slice,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result};
@@ -18,7 +23,7 @@ use gpui_util::{
     font_data_cache::FontDataCache,
     maybe,
 };
-use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
+use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard, RwLockWriteGuard};
 use smallvec::SmallVec;
 use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -35,6 +40,8 @@ use windows::{
 use windows_numerics::Vector2;
 
 use gpui::*;
+
+use plain_text::{PlainTextAnalyzer, PlainTextScratch};
 
 pub(crate) struct FontRenderingParams {
     gamma_ratios: [f32; 4],
@@ -89,6 +96,9 @@ struct FontInfo {
     fallback_families: Option<FontFallbacks>,
     fallbacks: Option<IDWriteFontFallback>,
     font_collection: IDWriteFontCollection1,
+    tab_interval_em: OnceLock<f32>,
+    simple_text_needs_no_typography: OnceLock<bool>,
+    draws_own_face: AtomicBool,
 }
 
 impl FontInfo {
@@ -118,6 +128,7 @@ struct DirectWriteComponents {
     in_memory_loader: IDWriteInMemoryFontFileLoader,
     builder: IDWriteFontSetBuilder1,
     text_renderer: TextRendererWrapper,
+    plain_text: PlainTextAnalyzer,
     system_ui_font_name: SharedString,
     system_subpixel_rendering: bool,
 }
@@ -143,13 +154,23 @@ struct DirectWriteState {
     /// of the same face served by DirectWrite, and a line shaped again would get another id.
     emoji_font: OnceLock<Option<FontInfo>>,
     measured: Mutex<Option<MeasuredGlyph>>,
-    tab_intervals_em: FxHashMap<FontId, f32>,
-    layout_line_scratch: Vec<u16>,
-    glyph_utf16_starts_scratch: Vec<usize>,
-    simple_text_needs_no_typography: FxHashMap<FontId, bool>,
-    run_order_scratch: Vec<(f32, usize)>,
-    index_converter: StringIndexConverter,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
+}
+
+#[derive(Default)]
+struct LineScratch {
+    plain_text: PlainTextScratch,
+    text: Vec<u16>,
+    glyph_utf16_starts: Vec<usize>,
+    run_order: Vec<(f32, usize)>,
+    index_converter: StringIndexConverter,
+    served_fonts: Vec<(usize, FontInfo)>,
+}
+
+const MAX_KEPT_SCRATCH: usize = 16 * 1024;
+
+thread_local! {
+    static LINE_SCRATCH: Cell<LineScratch> = Cell::default();
 }
 
 impl DirectWriteTextSystem {
@@ -165,6 +186,7 @@ impl DirectWriteTextSystem {
         unsafe { GetUserDefaultLocaleName(&mut locale) };
         let locale = HSTRING::from_wide(&locale);
         let text_renderer = TextRendererWrapper::new();
+        let plain_text = PlainTextAnalyzer::new(&factory)?;
 
         let system_subpixel_rendering = get_system_subpixel_rendering();
         let system_ui_font_name = get_system_ui_font_name();
@@ -174,6 +196,7 @@ impl DirectWriteTextSystem {
             in_memory_loader,
             builder,
             text_renderer,
+            plain_text,
             system_ui_font_name,
             system_subpixel_rendering,
         };
@@ -203,12 +226,6 @@ impl DirectWriteTextSystem {
                 font_info_cache: FxHashMap::default(),
                 emoji_font: OnceLock::new(),
                 measured: Mutex::new(None),
-                tab_intervals_em: FxHashMap::default(),
-                layout_line_scratch: Vec::new(),
-                glyph_utf16_starts_scratch: Vec::new(),
-                simple_text_needs_no_typography: FxHashMap::default(),
-                run_order_scratch: Vec::new(),
-                index_converter: StringIndexConverter::default(),
                 missing_glyph_sink: None,
             }),
         })
@@ -310,11 +327,22 @@ impl PlatformTextSystem for DirectWriteTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        let mut state = self.state.write();
-        let layout = state
-            .layout_line(&self.components, text, font_size, runs)
+        let mut scratch = LINE_SCRATCH.take();
+        let mut state = self.state.read();
+        let mut layout = state
+            .layout_line(&self.components, &mut scratch, text, font_size, runs)
             .log_err()
             .unwrap_or_else(|| glyphless_layout(text, font_size));
+        if !scratch.served_fonts.is_empty() {
+            let first_served = state.fonts.len();
+            drop(state);
+            let mut writer = self.state.write();
+            writer.cache_served_fonts(first_served, &mut scratch.served_fonts, &mut layout);
+            state = RwLockWriteGuard::downgrade(writer);
+        }
+        if scratch.text.capacity() <= MAX_KEPT_SCRATCH {
+            LINE_SCRATCH.set(scratch);
+        }
         state.report_missing_glyphs(text, runs, &layout);
         layout
     }
@@ -447,20 +475,22 @@ impl DirectWriteState {
                 fallback_families: None,
                 fallbacks: None,
                 font_collection,
+                tab_interval_em: OnceLock::new(),
+                simple_text_needs_no_typography: OnceLock::new(),
+                draws_own_face: AtomicBool::new(false),
             },
             key,
         ))
     }
 
-    /// Caches the face that DirectWrite drew a glyph run with. The glyph ids of the run are only
+    /// Describes the face that DirectWrite drew a glyph run with. The glyph ids of the run are only
     /// valid for that face, and another face can have the same family, weight and style: the
     /// regular file emboldened by DirectWrite has the attributes of the bold file.
-    fn cache_served_font_face(
-        &mut self,
+    fn served_font(
+        &self,
         components: &DirectWriteComponents,
         font_face: &IDWriteFontFace3,
-        font_face_key: usize,
-    ) -> Option<FontId> {
+    ) -> Option<FontInfo> {
         // SAFETY: `font_face` is a live COM object.
         let names = unsafe { font_face.GetFamilyNames() }.log_err()?;
         let font_family_h = HSTRING::from(get_name(names, &components.locale).log_err()?);
@@ -477,18 +507,49 @@ impl DirectWriteState {
         } else {
             self.system_font_collection.clone()
         };
-        Some(self.cache_font_info(
-            FontInfo {
-                font_family_h,
-                face_info: font_face_info(font_face),
-                font_face: font_face.clone(),
-                features,
-                fallback_families: None,
-                fallbacks: None,
-                font_collection,
-            },
-            font_face_key,
-        ))
+        Some(FontInfo {
+            font_family_h,
+            face_info: font_face_info(font_face),
+            font_face: font_face.clone(),
+            features,
+            fallback_families: None,
+            fallbacks: None,
+            font_collection,
+            tab_interval_em: OnceLock::new(),
+            simple_text_needs_no_typography: OnceLock::new(),
+            draws_own_face: AtomicBool::new(false),
+        })
+    }
+
+    fn cache_served_fonts(
+        &mut self,
+        first_served: usize,
+        served_fonts: &mut Vec<(usize, FontInfo)>,
+        layout: &mut LineLayout,
+    ) {
+        let font_ids: SmallVec<[FontId; 4]> = served_fonts
+            .drain(..)
+            .map(|(key, info)| match self.font_info_cache.get(&key) {
+                Some(&font_id) => font_id,
+                None => self.cache_font_info(info, key),
+            })
+            .collect();
+        for run in &mut layout.runs {
+            if let Some(served) = run.font_id.0.checked_sub(first_served) {
+                run.font_id = font_ids[served];
+            }
+        }
+    }
+
+    fn font_info<'a>(
+        &'a self,
+        served_fonts: &'a [(usize, FontInfo)],
+        font_id: FontId,
+    ) -> &'a FontInfo {
+        match font_id.0.checked_sub(self.fonts.len()) {
+            Some(served) => &served_fonts[served].1,
+            None => &self.fonts[font_id.0],
+        }
     }
 
     /// Entries of `font_info_cache` are keyed by the address of a face, so `info` has to own the
@@ -768,6 +829,9 @@ impl DirectWriteState {
                     fallback_families,
                     fallbacks,
                     font_collection: collection.clone(),
+                    tab_interval_em: OnceLock::new(),
+                    simple_text_needs_no_typography: OnceLock::new(),
+                    draws_own_face: AtomicBool::new(false),
                 };
                 Some(font_info)
             });
@@ -779,23 +843,24 @@ impl DirectWriteState {
     }
 
     fn layout_line(
-        &mut self,
+        &self,
         components: &DirectWriteComponents,
+        scratch: &mut LineScratch,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> Result<LineLayout> {
         let tab_interval = if let Some(first_run) = font_runs.first() {
             let font_id = first_run.font_id;
-            let interval = match self.tab_intervals_em.get(&font_id).copied() {
-                Some(interval) => interval,
+            let cached_interval = &self.fonts[font_id.0].tab_interval_em;
+            let interval = match cached_interval.get() {
+                Some(interval) => *interval,
                 None => {
                     let space = self.glyph_for_char(font_id, ' ').unwrap_or(GlyphId(0));
                     let advance = self.get_advance(font_id, space)?.width;
                     let units_per_em = self.font_metrics(font_id).units_per_em;
                     let interval = 4.0 * advance / units_per_em as f32;
-                    self.tab_intervals_em.insert(font_id, interval);
-                    interval
+                    *cached_interval.get_or_init(|| interval)
                 }
             };
             // DirectWrite rejects a tab stop of zero.
@@ -806,6 +871,7 @@ impl DirectWriteState {
         if !text.contains(is_line_separator) {
             return self.layout_line_without_separators(
                 components,
+                scratch,
                 text,
                 font_size,
                 font_runs,
@@ -844,6 +910,7 @@ impl DirectWriteState {
 
             let segment_layout = self.layout_line_without_separators(
                 components,
+                scratch,
                 segment,
                 font_size,
                 &segment_runs,
@@ -868,8 +935,9 @@ impl DirectWriteState {
     }
 
     fn layout_line_without_separators(
-        &mut self,
+        &self,
         components: &DirectWriteComponents,
+        scratch: &mut LineScratch,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
@@ -878,13 +946,23 @@ impl DirectWriteState {
         if font_runs.is_empty() {
             return Ok(glyphless_layout(text, font_size));
         }
+        if let Some(layout) = self.layout_plain_text(
+            components,
+            &mut scratch.plain_text,
+            text,
+            font_size,
+            font_runs,
+        ) {
+            return Ok(layout);
+        }
         // A paragraph's base direction is that of its first strong character (UAX #9, rules P2
         // and P3). Callers pass one paragraph at a time.
         let right_to_left = unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl;
+        let needs_typography = right_to_left || !self.needs_no_typography(text, font_runs);
         unsafe {
-            self.layout_line_scratch.clear();
-            self.layout_line_scratch.extend(text.encode_utf16());
-            let text_wide = &*self.layout_line_scratch;
+            scratch.text.clear();
+            scratch.text.extend(text.encode_utf16());
+            let text_wide = &*scratch.text;
 
             // A text layout has one fallback for all of its text.
             let runs_share_fallbacks = font_runs.iter().all(|run| {
@@ -951,33 +1029,21 @@ impl DirectWriteState {
                         current_text_utf16_length
                     },
                 };
-                layout.SetTypography(&base_font.features, text_range)?;
+                if needs_typography {
+                    layout.SetTypography(&base_font.features, text_range)?;
+                }
                 utf16_offset += current_text_utf16_length;
 
                 requested_fonts.push((text_range.length, first_run.font_id));
                 layout
             };
 
-            // Take the line's ascent and descent from the requested fonts only. DirectWrite's line
-            // metrics also cover fallback fonts, so typing a character drawn with a taller
-            // fallback font would move the whole line's baseline. DirectWrite puts a font's line
-            // gap above the baseline, so the ascent includes it here too.
             let metric_runs = if shared_font {
                 &font_runs[..1]
             } else {
                 font_runs
             };
-            let (ascent, descent) =
-                metric_runs
-                    .iter()
-                    .fold((Pixels::ZERO, Pixels::ZERO), |(ascent, descent), run| {
-                        let metrics = self.font_metrics(run.font_id);
-                        let scale = font_size / metrics.units_per_em as f32;
-                        (
-                            ascent.max(scale * (metrics.ascent + metrics.line_gap)),
-                            descent.max(scale * -metrics.descent),
-                        )
-                    });
+            let (ascent, descent) = self.ascent_and_descent(font_size, metric_runs);
             let mut break_ligatures = true;
             for run in &font_runs[1..] {
                 if run.len == 0 {
@@ -1016,39 +1082,48 @@ impl DirectWriteState {
                     if stretch != base_stretch {
                         text_layout.SetFontStretch(stretch, text_range)?;
                     }
-                    text_layout.SetTypography(&font_info.features, text_range)?;
+                    if needs_typography {
+                        text_layout.SetTypography(&font_info.features, text_range)?;
+                    }
                 }
                 break_ligatures = !break_ligatures;
             }
             if !runs_share_fallbacks {
-                self.set_fallback_fonts(components, &text_layout, text, font_runs)?;
+                self.set_fallback_fonts(components, &text_layout, text, text_wide, font_runs)?;
             }
 
-            // A right-to-left line already has a width, measured with the typography.
-            if !right_to_left && self.needs_no_typography(text, font_runs) {
-                let whole_text = DWRITE_TEXT_RANGE {
-                    startPosition: 0,
-                    length: self.layout_line_scratch.len() as u32,
-                };
-                text_layout.SetTypography(None, whole_text)?;
-            }
-            self.index_converter.reset(text);
-            let (mut width, mut runs) =
-                self.draw_text_layout(components, &text_layout, right_to_left, &requested_fonts)?;
-            if text.contains(starts_or_requests_emoji)
-                && let Some(emoji_font) = self.emoji_font(components)
-            {
-                let monochrome_emoji =
-                    monochrome_emoji(text, &runs, emoji_font, |position, font_id| {
-                        self.is_app_fallback(position, font_id, &requested_fonts)
-                    });
-                if !monochrome_emoji.is_empty() {
+            scratch.index_converter.reset(text);
+            let (mut width, mut runs) = self.draw_text_layout(
+                components,
+                scratch,
+                &text_layout,
+                right_to_left,
+                &requested_fonts,
+            )?;
+            if text.contains(starts_or_requests_emoji) {
+                let monochrome_emoji = monochrome_emoji(
+                    text,
+                    &runs,
+                    || self.emoji_font(components),
+                    |position, font_id| {
+                        self.is_app_fallback(
+                            &scratch.served_fonts,
+                            position,
+                            font_id,
+                            &requested_fonts,
+                        )
+                    },
+                );
+                if !monochrome_emoji.is_empty()
+                    && let Some(emoji_font) = self.emoji_font(components)
+                {
                     for range in monochrome_emoji {
                         text_layout.SetFontCollection(&emoji_font.font_collection, range)?;
                         text_layout.SetFontFamilyName(&emoji_font.font_family_h, range)?;
                     }
                     (width, runs) = self.draw_text_layout(
                         components,
+                        scratch,
                         &text_layout,
                         right_to_left,
                         &requested_fonts,
@@ -1070,6 +1145,23 @@ impl DirectWriteState {
         }
     }
 
+    /// Takes the line's ascent and descent from the requested fonts only. DirectWrite's line
+    /// metrics also cover fallback fonts, so typing a character drawn with a taller fallback font
+    /// would move the whole line's baseline. DirectWrite puts a font's line gap above the baseline,
+    /// so the ascent includes it here too.
+    fn ascent_and_descent(&self, font_size: Pixels, font_runs: &[FontRun]) -> (Pixels, Pixels) {
+        font_runs
+            .iter()
+            .fold((Pixels::ZERO, Pixels::ZERO), |(ascent, descent), run| {
+                let metrics = self.font_metrics(run.font_id);
+                let scale = font_size / metrics.units_per_em as f32;
+                (
+                    ascent.max(scale * (metrics.ascent + metrics.line_gap)),
+                    descent.max(scale * -metrics.descent),
+                )
+            })
+    }
+
     /// Sets the fonts of the characters that the fonts of `font_runs` lack, each from the
     /// fallbacks of its own run.
     fn set_fallback_fonts(
@@ -1077,10 +1169,11 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         layout: &IDWriteTextLayout,
         text: &str,
+        text_wide: &[u16],
         font_runs: &[FontRun],
     ) -> Result<()> {
         let source: IDWriteTextAnalysisSource = FallbackAnalysisSource {
-            text: self.layout_line_scratch.iter().copied().collect(),
+            text: text_wide.iter().copied().collect(),
             locale: components.locale.clone(),
         }
         .into();
@@ -1149,8 +1242,9 @@ impl DirectWriteState {
 
     /// Returns the width and the glyphs of a layout whose fonts are set.
     fn draw_text_layout(
-        &mut self,
+        &self,
         components: &DirectWriteComponents,
+        scratch: &mut LineScratch,
         text_layout: &IDWriteTextLayout,
         right_to_left: bool,
         requested_fonts: &[(u32, FontId)],
@@ -1164,10 +1258,11 @@ impl DirectWriteState {
             }
         }
 
-        self.run_order_scratch.clear();
+        scratch.run_order.clear();
         let mut renderer_context = RendererContext {
             text_system: self,
             components,
+            scratch,
             runs: Vec::new(),
             runs_in_visual_order: true,
             layout: text_layout,
@@ -1192,6 +1287,7 @@ impl DirectWriteState {
     /// that the app both added and listed for that text.
     fn is_app_fallback(
         &self,
+        served_fonts: &[(usize, FontInfo)],
         position: u32,
         font_id: FontId,
         requested_fonts: &[(u32, FontId)],
@@ -1200,7 +1296,7 @@ impl DirectWriteState {
         let Some(&(_, requested)) = requested_fonts.get(source) else {
             return false;
         };
-        let font = &self.fonts[font_id.0];
+        let font = self.font_info(served_fonts, font_id);
         requested != font_id
             && self.fonts[requested.0]
                 .fallback_families
@@ -1859,8 +1955,9 @@ impl TextRendererWrapper {
 struct TextRenderer;
 
 struct RendererContext<'t, 'a, 'b> {
-    text_system: &'t mut DirectWriteState,
+    text_system: &'t DirectWriteState,
     components: &'a DirectWriteComponents,
+    scratch: &'t mut LineScratch,
     runs: Vec<ShapedRun>,
     runs_in_visual_order: bool,
     layout: &'b IDWriteTextLayout,
@@ -1870,7 +1967,7 @@ struct RendererContext<'t, 'a, 'b> {
 
 impl RendererContext<'_, '_, '_> {
     fn push_run(&mut self, left: f32, run: ShapedRun) {
-        let order = &mut self.text_system.run_order_scratch;
+        let order = &mut self.scratch.run_order;
         if order
             .last()
             .is_some_and(|(previous_left, _)| previous_left.total_cmp(&left).is_gt())
@@ -1887,7 +1984,7 @@ impl RendererContext<'_, '_, '_> {
         }
 
         // A style boundary can split an RTL span into callbacks delivered rightmost first.
-        let order = &mut self.text_system.run_order_scratch;
+        let order = &mut self.scratch.run_order;
         order.sort_unstable_by(|(left_a, source_a), (left_b, source_b)| {
             left_a
                 .total_cmp(left_b)
@@ -1992,7 +2089,18 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             .requested_fonts
             .get(source)
             .map(|&(_, id)| id)
-            .filter(|id| context.text_system.fonts[id.0].font_face == *font_face)
+            .filter(|id| {
+                let font = &context.text_system.fonts[id.0];
+                let draws_own_face = font.font_face == *font_face;
+                if draws_own_face && !font.draws_own_face.load(Ordering::Relaxed) {
+                    // DirectWrite splits lines in symbol fonts differently.
+                    // SAFETY: `font_face` is a live COM object.
+                    let is_symbol_font = unsafe { font_face.IsSymbolFont() }.as_bool();
+                    font.draws_own_face
+                        .store(!is_symbol_font, Ordering::Relaxed);
+                }
+                draws_own_face
+            })
             .or_else(|| {
                 context
                     .text_system
@@ -2002,11 +2110,21 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             })
             // DirectWrite can serve a face that we did not create, usually from font fallback.
             .or_else(|| {
-                context.text_system.cache_served_font_face(
-                    context.components,
-                    font_face,
-                    font_face_key,
-                )
+                let served_fonts = &mut context.scratch.served_fonts;
+                let served = match served_fonts
+                    .iter()
+                    .position(|(key, _)| *key == font_face_key)
+                {
+                    Some(served) => served,
+                    None => {
+                        let info = context
+                            .text_system
+                            .served_font(context.components, font_face)?;
+                        served_fonts.push((font_face_key, info));
+                        served_fonts.len() - 1
+                    }
+                };
+                Some(FontId(context.text_system.fonts.len() + served))
             })
             .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
 
@@ -2038,7 +2156,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     id: GlyphId(u32::from(space)),
                     position: point(px(metrics.left), px(0.0)),
                     index: context
-                        .text_system
+                        .scratch
                         .index_converter
                         .utf8_ix_for_utf16_ix(position as usize),
                     is_emoji: false,
@@ -2054,7 +2172,10 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 context.push_run(run_left, ShapedRun { font_id, glyphs });
             }
         } else {
-            let face_info = &context.text_system.fonts[font_id.0].face_info;
+            let face_info = &context
+                .text_system
+                .font_info(&context.scratch.served_fonts, font_id)
+                .face_info;
             let glyph_ids = unsafe {
                 slice_from_nullable(
                     glyphrun.glyphIndices,
@@ -2086,7 +2207,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             let glyph_utf16_starts = glyph_utf16_start_indices(
                 cluster_map,
                 glyph_count,
-                &mut context.text_system.glyph_utf16_starts_scratch,
+                &mut context.scratch.glyph_utf16_starts,
             );
             // At odd bidi levels the glyphs extend leftwards from the baseline origin.
             let is_rtl = glyphrun.bidiLevel % 2 == 1;
@@ -2102,10 +2223,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 let id = GlyphId(*glyph_id as u32);
                 let utf16_idx = desc.textPosition as usize + glyph_utf16_starts[glyph_idx];
                 let is_emoji = face_info.is_color_glyph(id)
-                    && !requests_text_presentation(
-                        &context.text_system.layout_line_scratch,
-                        utf16_idx,
-                    );
+                    && !requests_text_presentation(&context.scratch.text, utf16_idx);
                 let glyph_advance = glyph_advances[glyph_idx];
                 let offset =
                     glyph_offsets.map_or_else(Default::default, |offsets| offsets[glyph_idx]);
@@ -2119,7 +2237,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     id,
                     position: point(px(x), px(-offset.ascenderOffset)),
                     index: context
-                        .text_system
+                        .scratch
                         .index_converter
                         .utf8_ix_for_utf16_ix(utf16_idx),
                     is_emoji,
@@ -2263,10 +2381,10 @@ const EMOJI_FONT_FAMILY: &str = "Segoe UI Emoji";
 ///
 /// Leaves out emoji drawn with a font for which `is_app_fallback` returns true at their UTF-16
 /// offset. The app chose that font for them.
-fn monochrome_emoji(
+fn monochrome_emoji<'a>(
     text: &str,
     runs: &[ShapedRun],
-    emoji_font: &FontInfo,
+    emoji_font: impl Fn() -> Option<&'a FontInfo>,
     is_app_fallback: impl Fn(u32, FontId) -> bool,
 ) -> Vec<DWRITE_TEXT_RANGE> {
     let font_at = |index: usize| {
@@ -2283,9 +2401,11 @@ fn monochrome_emoji(
     let has_color_glyph = |character: char| {
         // The digits, `#` and `*` get their color from the keycap around them.
         character.is_ascii()
-            || emoji_font
-                .glyph_for_char(character)
-                .is_some_and(|glyph_id| emoji_font.face_info.is_color_glyph(glyph_id))
+            || emoji_font().is_some_and(|emoji_font| {
+                emoji_font
+                    .glyph_for_char(character)
+                    .is_some_and(|glyph_id| emoji_font.face_info.is_color_glyph(glyph_id))
+            })
     };
     let mut utf16_offset = 0;
     text.grapheme_indices(true)
@@ -3025,6 +3145,8 @@ fn is_line_separator(character: char) -> bool {
 
 #[cfg(test)]
 mod font_bounds_tests;
+#[cfg(test)]
+mod parallel_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3464,7 +3586,8 @@ mod tests {
             assert!(layout.width > px(0.0));
         }
         let state = fonts.state.read();
-        assert_eq!(state.tab_intervals_em.len(), 1);
+        assert_eq!(state.fonts.len(), 1);
+        assert!(state.fonts[font_id.0].tab_interval_em.get().is_some());
         Ok(())
     }
 
@@ -3494,7 +3617,10 @@ mod tests {
                         }],
                     );
                     assert_eq!(
-                        fonts.state.read().tab_intervals_em.get(&font_id).copied(),
+                        fonts.state.read().fonts[font_id.0]
+                            .tab_interval_em
+                            .get()
+                            .copied(),
                         Some(interval)
                     );
                     if text == "\t" {
