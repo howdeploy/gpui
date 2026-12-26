@@ -1,0 +1,26 @@
+name: Verify Windows titlebar_double_click and window_controls
+
+on:
+  push:
+    branches:
+      - checks/windows-titlebar-double-click
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy gpui_platform_windows
+        run: cargo clippy -p gpui_platform_windows --tests -- -D warnings
+      - name: Run Windows HWND titlebar and window_controls tests
+        run: |
+          cargo test -p gpui_platform_windows titlebar_double_click -- --nocapture
+          cargo test -p gpui_platform_windows window_controls_reflect -- --nocapture
+          cargo test -p gpui_platform_windows zoom_is_ignored_for_a_fixed_size_window -- --nocapture
